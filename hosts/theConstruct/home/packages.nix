@@ -100,7 +100,11 @@ EOF
         obs-vkcapture                # Game Capture (Vulkan/OpenGL)
         obs-pipewire-audio-capture   # Per-application audio capture
         obs-backgroundremoval        # AI background removal
-        distroav                     # NDI support
+        # distroav (NDI) removed 2026-12-03: it drags in the `ndi` package, whose
+        # fixed-output hash for Install_NDI_SDK_v6_Linux.tar.gz no longer matches
+        # what upstream serves, so every flake update failed to build the whole
+        # system (specified 8DFPJFRG…, got GwZsygdt…). Re-add only together with a
+        # working `ndi` override, and never without rebuilding the OBS wrapper.
         obs-source-record            # Source Record filter
         advanced-scene-switcher      # Auto scene switcher module
 

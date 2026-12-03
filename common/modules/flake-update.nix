@@ -69,7 +69,20 @@
           || echo "warning: flake.lock commit failed; continuing" >&2
       fi
 
-      if ! rebuild build >/dev/null 2>&1; then
+      # Rebuild output goes to the journal, not to /dev/null. Three consecutive
+      # weekly builds failed silently because every diagnostic was discarded, and
+      # the journal only said "build failed". The full log is kept per run; the
+      # tail is echoed to stderr so `journalctl -u nix-flake-update` shows the
+      # actual error (an NDI hash mismatch is what it would have shown).
+      LOG=/var/tmp/nix-flake-update-build.log
+      show_failure() {
+        echo "--- last 40 lines of $LOG ---" >&2
+        ${pkgs.coreutils}/bin/tail -n 40 "$LOG" >&2 || true
+        echo "--- end of log ---" >&2
+      }
+
+      if ! rebuild build >"$LOG" 2>&1; then
+        show_failure
         notify -u critical "NixOS update" "build failed, see journalctl -u nix-flake-update"
         exit 1
       fi
@@ -105,11 +118,12 @@
       if [ "$reboot" = no ]; then
         # Same kernel and driver as the running system: nothing here needs a
         # reboot, so apply it now like the timer always used to.
-        if rebuild switch >/dev/null 2>&1; then
+        if rebuild switch >>"$LOG" 2>&1; then
           runbe ${pkgs.coreutils}/bin/sh -c "rm -f '$MARKER'"
           notify "NixOS updated" "Applied automatically (no reboot needed)."
           exit 0
         fi
+        show_failure
         notify -u critical "NixOS update" "automatic switch failed, see journalctl -u nix-flake-update"
         exit 1
       fi
@@ -118,7 +132,8 @@
       # the old module is still loaded leaves the GPU broken until the reboot, so
       # make the new generation the boot default instead and let the reboot apply
       # both halves at once.
-      if ! rebuild boot >/dev/null 2>&1; then
+      if ! rebuild boot >>"$LOG" 2>&1; then
+        show_failure
         notify -u critical "NixOS update" "staging the update failed, see journalctl -u nix-flake-update"
         exit 1
       fi
