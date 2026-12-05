@@ -41,10 +41,11 @@
       specialArgs = { inherit inputs; unstable = unstable; };
       modules = [
         ./hosts/${host}/default.nix
-        # Waybar from upstream master while nixpkgs is still on 0.15.0, which
-        # cannot dispatch workspace switches under Hyprland's Lua config.
-        # Self-disables at waybar >= 0.16 — see the file header.
-        { nixpkgs.overlays = [ (import ./overlays/waybar-lua.nix) ]; }
+        # Waybar comes straight from nixpkgs now. The overlay that pinned it to
+        # upstream master existed because 0.15.0 dispatched workspace switches
+        # with Hyprland's legacy IPC form, which the Lua config manager rejects.
+        # nixpkgs 27.05 ships 0.16.0, which dispatches correctly, so the overlay
+        # and its runTests workaround were deleted on 2026-12-03.
         home-manager.nixosModules.home-manager
         {
           home-manager.useGlobalPkgs = true;

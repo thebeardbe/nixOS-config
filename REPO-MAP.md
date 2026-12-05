@@ -69,9 +69,10 @@ theme.json                   # Central design tokens — shared by ALL modules
   1. Host's own `default.nix`
   2. Home-manager with shared `home/home.nix` + host-specific `home/default.nix`
   3. Optional private secret modules (toggle by uncommenting the `nix-secrets` input)
-- No package overlays except one: `overlays/waybar-lua.nix` pins Waybar from
-  git master, because 0.15.0 cannot dispatch workspace clicks under a Lua
-  Hyprland config. Version-gated, see `NOTES.md`.
+- No package overlays. One existed until 2026-12-03: `overlays/waybar-lua.nix`
+  pinned Waybar from git master because 0.15.0 could not dispatch workspace
+  clicks under a Lua Hyprland config. nixpkgs 27.05 ships Waybar 0.16.0, which
+  can, so the overlay, its `runTests` workaround and its NOTES entry are gone.
 
 ### Build commands (run from the repo checkout)
 ```bash
