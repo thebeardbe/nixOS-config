@@ -93,7 +93,7 @@
 
       if [ -z "$NEW" ] || { [ "$NEW" = "$CUR" ] && [ "$CUR" = "$BOOTED" ]; }; then
         # Nothing to do: clear any stale marker from a previous week.
-        runbe ${pkgs.coreutils}/bin/sh -c "rm -f '$MARKER'"
+        runbe ${pkgs.coreutils}/bin/rm -f "$MARKER"
         exit 0
       fi
 
@@ -119,7 +119,7 @@
         # Same kernel and driver as the running system: nothing here needs a
         # reboot, so apply it now like the timer always used to.
         if rebuild switch >>"$LOG" 2>&1; then
-          runbe ${pkgs.coreutils}/bin/sh -c "rm -f '$MARKER'"
+          runbe ${pkgs.coreutils}/bin/rm -f "$MARKER"
           notify "NixOS updated" "Applied automatically (no reboot needed)."
           exit 0
         fi
@@ -153,8 +153,13 @@
         echo "After the reboot, check with:  nvidia-smi -L"
       } > /tmp/nixos-update-marker
 
-      runbe ${pkgs.coreutils}/bin/sh -c \
-        "mkdir -p '$(${pkgs.coreutils}/bin/dirname "$MARKER")' && cat /tmp/nixos-update-marker > '$MARKER'"
+      # coreutils ships no `sh`. Routing these through ${pkgs.coreutils}/bin/sh
+      # made every successful run end with env exiting 127 ("No such file or
+      # directory"), so systemd marked the unit failed even though the update had
+      # worked. Call the binaries directly instead.
+      runbe ${pkgs.coreutils}/bin/mkdir -p "$(${pkgs.coreutils}/bin/dirname "$MARKER")"
+      runbe ${pkgs.coreutils}/bin/cp /tmp/nixos-update-marker "$MARKER"
+
 
       notify -u normal "NixOS update staged (reboot when convenient)" \
         "Includes a $why change. Set as the boot default; reboot when you like. See 'os-update-status'."
