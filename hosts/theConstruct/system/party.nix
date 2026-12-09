@@ -1,4 +1,4 @@
-# LAN party station: the five services that have to be up before the kids arrive
+# LAN party station: the four services that have to be up before the kids arrive
 # and after every reboot. Each unit runs the launcher script from the lanparty
 # repository, which already refuses to start on a busy port, waits for its own
 # readiness and stops its children on TERM, so there is no second copy of the
@@ -72,7 +72,7 @@ let
 in
 {
   systemd.targets.party = {
-    description = "LAN party station (scoreboard and the four game servers)";
+    description = "LAN party station (scoreboard and the three game servers)";
     wantedBy = [ "multi-user.target" ];
   };
 
@@ -83,11 +83,6 @@ in
     execStart = "scoreboard/run.sh";
     # The scoreboard server itself stops cleanly on SIGTERM and flushes SQLite.
     stopTimeout = 20;
-  };
-
-  systemd.services.party-ddnet = mkService {
-    description = "LAN party DDNet server (8303/udp)";
-    execStart = "scripts/ddnet-lan.sh";
   };
 
   systemd.services.party-stk = mkService {

@@ -48,7 +48,7 @@
 
   # Firewall: the local LAN is trusted outright. enp8s0 is the party LAN NIC
   # (192.168.100.0/24) and the rigs need whatever port a game server decides to
-  # use (scoreboard 3000, UT 7777, DDNet 8303, SuperTuxKart 2757, Trackmania
+  # use (scoreboard 3000, UT 7777, SuperTuxKart 2757, Trackmania
   # 2350, plus the query and RCON ports), so the interface is trusted instead of
   # keeping an allow-list that breaks whenever a server changes.
   # trustedInterfaces is honoured by both firewall backends; the nftables-only
