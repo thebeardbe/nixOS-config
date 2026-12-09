@@ -20,7 +20,7 @@ theme.json                   # Central design tokens — shared by ALL modules
 ├── home/                    # Shared home-manager config (user-level)
 │   ├── home.nix             # Entry point
 │   ├── packages.nix         # Shared user packages
-│   ├── files/               # Dotfiles and helper scripts (hyprland.lua, screenrc, ddnet-test-map, llama compose)
+│   ├── files/               # Dotfiles (hyprland.lua, screenrc, llama compose)
 │   └── modules/             # Home-manager modules (15 modules + hyprpaper.conf)
 ├── hosts/
 │   ├── theConstruct/        # Desktop: AMD Ryzen 5600 + RTX 3060 Ti
@@ -32,7 +32,7 @@ theme.json                   # Central design tokens — shared by ALL modules
 │       ├── default.nix
 │       ├── hardware-configuration.nix
 │       ├── system/          # Touchpad, silent boot, Ubuntu dual-boot
-│       └── home/            # host.lua, packages (moonlight-qt, ddnet, ddnet-test-map)
+│       └── home/            # host.lua, packages (moonlight-qt)
 ├── secrets/                 # Docs for private nix-secrets flake
 ├── wallpapers/              # 6 Otherland-themed wallpapers
 ├── recovery-scripts/        # Standalone recovery tools (unlock-session)
@@ -512,9 +512,7 @@ Systemd user timer that checks battery level every 2 minutes:
 
 **NOTE:** Touchpad options use Lua API names (tap_to_click), not hyprlang names (tap).
 
-**`packages.nix`:** `moonlight-qt` (from **unstable** — main nixpkgs FFmpeg 9 broke the 6.1.0 build; unstable provides it against FFmpeg 8.1.2) — game streaming client (connects to Sunshine on theConstruct).
-
-Also `ddnet` and `ddnet-test-map` (foxyNix only): DDNet is installed here to author and test maps for the LAN party rigs in `Documents/lanparty` (`modules/games.nix` installs the same package; both pins were on 20.1.1 when this was added). `ddnet-test-map` is the wrapper in `home/files/ddnet-test-map`, documented below.
+**`packages.nix`:** `moonlight-qt` (from **unstable** — main nixpkgs FFmpeg 9 broke the 6.1.0 build; unstable provides it against FFmpeg 8.1.2) — game streaming client (connects to Sunshine on theConstruct)
 
 ---
 
@@ -562,13 +560,6 @@ Pi coding agent default settings:
 
 ### `home/files/screenrc`
 GNU Screen config with vim-style tab navigation (Ctrl+A + h/j/k/l) and 4 initial tabs.
-
-### `home/files/ddnet-test-map`
-`ddnet-test-map <map>` runs a throwaway DDRace server for one map, and with `--client` it also starts DDNet already connected, so a map is tested in one command. Installed only on foxyNix (a `writeShellScriptBin` in `hosts/foxyNix/home/packages.nix`); the rigs get their client from `Documents/lanparty` and do not need it.
-
-The map is accepted as a path, as a name in `~/.local/share/ddnet/maps`, or as a bundled pool name (`--list` prints both). The server runs with `XDG_DATA_HOME` pointed at a fresh `mktemp` dir under `~/.cache/ddnet-test-map`, holding its own `maps/`, `autoexec_server.cfg` (DDRace, `sv_register 0`, SQLite finishes, as in `Documents/lanparty/docs/servers/ddnet.md`), log and database, so the real `~/.local/share/ddnet` (client maps, editor state, `autoexec_server.log`) is never touched. `--keep` keeps that dir for inspection, `--port` moves it off 8303, and it prints the `connect <lan-ip>:<port>` line for the other machines.
-
-Both ways a test server can fail are read back from its own log rather than trusted to the exit code, because it keeps running after either: `Failed to bind socket` (port in use) and `failed to load map` (corrupt or not a DDNet map) both produce a message and a non-zero exit. `brokentest.map` in the user's maps dir is a deliberately truncated map and exits 1 with that message.
 
 ### `home/files/llama/`
 Local llama.cpp router on CUDA for theConstruct's RTX 3060 Ti. Both repo files are deployed to `~/.config/llama/` on **theConstruct only** (not on foxyNix, since the GPU device and the model directory are host-local), and they are the whole definition of the container: the lifecycle is manual, nothing starts the container at boot, and it is started and stopped with the `llama` command (`llama up | stop | down | restart | status | logs | help`), a `writeShellScriptBin` in `hosts/theConstruct/home/packages.nix` that wraps `docker compose` against this file (`restart: "no"`).
