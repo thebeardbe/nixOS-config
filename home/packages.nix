@@ -4,7 +4,29 @@
   home.packages = with pkgs; [
     # Communication & Productivity
     obsidian         # Note-taking / knowledge base
-    discord          # Voice/text chat
+    # Discord 1.0.171 dropped the legacy module updater, and the new hosts only
+    # load local modules when resources/build_info.json sets `disableUpdater` and
+    # `localModulesRoot`. Without both keys the client dies with
+    # "Cannot find module 'discord_desktop_core'" (nixpkgs#587050, fixed upstream
+    # after this pin, 2026-12-02). nixpkgs already stages modules/ in the store,
+    # so only the manifest needs the two keys. Delete this override once the
+    # pinned nixpkgs carries the fix; verify with:
+    #   grep -c disableUpdater $(nix eval --raw --impure --expr \
+    #     'let f=builtins.getFlake "'$PWD'"; p=f.inputs.nixpkgs.legacyPackages.x86_64-linux;
+    #      in p.discord.unwrappedDiscord.outPath')/opt/Discord/resources/build_info.json
+    (discord.override {
+      unwrappedDiscord = discord.unwrappedDiscord.overrideAttrs (old: {
+        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.jq ];
+        postInstall = (old.postInstall or "") + ''
+          for app in "$out"/opt/*/; do
+            ${pkgs.jq}/bin/jq --arg root "''${app}modules" \
+              '. + { disableUpdater: true, localModulesRoot: $root }' \
+              "$app/resources/build_info.json" > build_info.json
+            install -m444 build_info.json "$app/resources/build_info.json"
+          done
+        '';
+      });
+    })               # Voice/text chat
     unstable.signal-desktop   # Encrypted messaging (from unstable for latest version)
     firefox          # Web browser
     chromium         # Alternative web browser
