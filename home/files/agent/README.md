@@ -25,6 +25,19 @@ applied.
 Do not edit the live copies under `~/.pi/agent/` directly. They are symlinks
 into the Nix store, and the next rebuild overwrites any local change.
 
+## Packages
+
+Pi packages are declared in `settings.json` under `packages` and installed by
+pi itself into `~/.pi/agent/npm` (or `git/`) at startup, so they are not
+linked by home-manager:
+
+- `npm:pi-web-access` - web search, URL fetching, PDF and video reading
+- `npm:@upstash/context7-pi` - library documentation lookup
+- `npm:pi-lumo` - our own provider for Proton's official Lumo API
+  (`lumo-lite`, `lumo-max`, `apertus-15`), source in `~/Projects/pi-lumo` at
+  <https://github.com/thebeardbe/pi-lumo>. It needs a Lumo API key in
+  `auth.json`, which `/login` stores per machine.
+
 ## Runtime state is intentionally unmanaged
 
 The following paths stay writable on each machine and are deliberately not

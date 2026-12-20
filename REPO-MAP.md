@@ -377,7 +377,7 @@ Otherland-themed lock screen:
 #### `agent.nix` — Pi Coding Agent (SDK Integration)
 - Node.js + npm
 - `~/.npm-global/bin` in PATH, npm prefix set to `~/.npm-global`
-- Settings from `home/files/agent/settings.json` (provider: deepseek, model: deepseek-flash, thinking: high)
+- Settings from `home/files/agent/settings.json` (provider: deepseek, model: deepseek-flash, thinking: high; packages: pi-web-access, context7-pi, pi-lumo)
 - Auth.json deployed from private secrets on first install
 
 #### `secrets.nix` — Secret Option Declarations
@@ -548,7 +548,7 @@ No upstream fix yet, so these scripts are the workaround.
 Pi coding agent default settings:
 ```json
 {
-  "packages": ["npm:pi-web-access"],
+  "packages": ["npm:pi-web-access", "npm:@upstash/context7-pi", "npm:pi-lumo"],
   "defaultProvider": "deepseek",
   "defaultModel": "deepseek-flash",
   "defaultThinkingLevel": "high",
@@ -557,6 +557,7 @@ Pi coding agent default settings:
 }
 
 ```
+`npm:pi-lumo` is our own provider package for Proton's official Lumo API (models `lumo-lite`, `lumo-max`, `apertus-15`), source at `~/Projects/pi-lumo` and <https://github.com/thebeardbe/pi-lumo>, published on npm. It is selected per session with `/model`; the startup default stays deepseek. API facts and the verified compat flags are in the agent-notes `pi/lumo-api.md` note.
 
 ### `home/files/screenrc`
 GNU Screen config with vim-style tab navigation (Ctrl+A + h/j/k/l) and 4 initial tabs.

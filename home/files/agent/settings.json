@@ -1,7 +1,8 @@
 {
   "packages": [
     "npm:pi-web-access",
-    "npm:@upstash/context7-pi"
+    "npm:@upstash/context7-pi",
+    "npm:pi-lumo"
   ],
   "lastChangelogVersion": "0.79.8",
   "defaultProvider": "deepseek",
