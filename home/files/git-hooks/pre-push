@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
 # Chain the repository's own hook, then run the pi-workflow gate on pre-push.
+#
+# Source of truth for the gate: the pi-workflow package is declared as a git
+# package in home/files/agent/settings.json
+# (git:http://sellars:8082/git/pi-workflow.git@main, served read-only by the
+# sellars git server). pi installs it under ~/.pi/agent/git/<host>/<path>, where
+# <host> is the URL hostname without the port and <path> is the URL pathname
+# without the .git suffix. That puts the gate at:
+#   ~/.pi/agent/git/sellars/git/pi-workflow/bin/push-gate.ts
+# No drive mount and no separate checkout is needed: the same source reaches
+# both hosts through pi.
 set -uo pipefail
 
 hook_name="$(basename "$0")"
-gate="/mnt/black-glass/Git-projects/pi-workflow/bin/push-gate.ts"
+gate="$HOME/.pi/agent/git/sellars/git/pi-workflow/bin/push-gate.ts"
 
 common_dir="$(git rev-parse --git-common-dir 2>/dev/null || true)"
 if [ -z "$common_dir" ]; then
@@ -41,7 +51,10 @@ if [ -x "$repo_hook" ]; then
 fi
 
 if [ ! -f "$gate" ]; then
-  printf '%s\n' "pi-workflow push gate not found at $gate; refusing to push (is the drive mounted?)" >&2
+  printf '%s\n' \
+    "pi-workflow push gate not found at $gate; refusing to push" \
+    "The gate comes from the pi-workflow package (git:http://sellars:8082/git/pi-workflow.git@main)." \
+    "Start pi once, or run 'pi update --extensions', so the package is installed, then push again." >&2
   exit 1
 fi
 

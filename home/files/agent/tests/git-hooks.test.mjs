@@ -3,7 +3,8 @@
 //
 // Every runtime test uses a throwaway git repository and a hermetic copy of
 // the hook whose gate path is rewritten to a temporary recording script. The
-// real push-gate path and the real drive are never touched.
+// real installed push-gate path (pi's git package install under
+// ~/.pi/agent/git) is never touched.
 //
 // Run with:  node --test tests/*.test.mjs
 
@@ -22,7 +23,7 @@ const REPO_ONLY_SKIP =
 const HOME_NIX = REPO_ROOT === null ? null : path.join(REPO_ROOT, "home", "home.nix");
 const PRE_PUSH =
   REPO_ROOT === null ? null : path.join(REPO_ROOT, "home", "files", "git-hooks", "pre-push");
-const ORIGINAL_GATE = "/mnt/black-glass/Git-projects/pi-workflow/bin/push-gate.ts";
+const ORIGINAL_GATE = "$HOME/.pi/agent/git/sellars/git/pi-workflow/bin/push-gate.ts";
 
 function skipWithoutRepo(t) {
   if (REPO_ROOT === null) {

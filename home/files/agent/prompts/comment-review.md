@@ -6,7 +6,7 @@ Scope: $@
 
 Run the comment report from the project directory with the bash tool:
 
-`node --experimental-strip-types /mnt/black-glass/Git-projects/pi-workflow/bin/comment-report.ts`
+`node --experimental-strip-types /home/thebeardbe/.pi/agent/git/sellars/git/pi-workflow/bin/comment-report.ts`
 
 If Scope is set, pass the scope paths as arguments to the command. If Scope is
 empty, run it with no path arguments so the report covers the current change. A

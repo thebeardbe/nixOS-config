@@ -77,10 +77,18 @@ linked by home-manager:
   (`lumo-lite`, `lumo-max`, `apertus-15`), source in `~/Projects/pi-lumo` at
   <https://github.com/thebeardbe/pi-lumo>. It needs a Lumo API key in
   `auth.json`, which `/login` stores per machine.
-- `/mnt/black-glass/Git-projects/pi-workflow` - local checkout of the
-  `pi-workflow` package on the permanent SATA mount. Loads the `comment-guard`,
-  `test-guard`, `workflow-gate` and `orchestrator-guard` extensions and the
-  `comment-discipline` and `workflow-discipline` skills.
+- `git:http://sellars:8082/git/pi-workflow.git@main` - the `pi-workflow` package,
+  served read-only by the sellars git server (design notes in
+  `~/Documents/agent-notes/pi/workflow.md`; development happens in the
+  pi-workflow checkout on theConstruct). pi installs it into
+  `~/.pi/agent/git/sellars/git/pi-workflow`; that installed copy is also what
+  `home/files/git-hooks/pre-push` runs (`bin/push-gate.ts`). Loads the
+  `comment-guard`, `test-guard`, `workflow-gate` and `orchestrator-guard`
+  extensions, the `comment-discipline` and `workflow-discipline` skills, and the
+  `comment-report` CLI the `/comment-review` prompt calls. Push a change from the
+  checkout to `ssh://sellars-git/srv/git/pi-workflow.git` (`master:main`); pi
+  fetches `@main` at startup or on `pi update --extensions`, so no rebuild is
+  needed to pick up a new guard.
 
 ## Runtime state is intentionally unmanaged
 

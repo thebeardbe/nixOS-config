@@ -3,7 +3,7 @@
     "npm:pi-web-access",
     "npm:@upstash/context7-pi",
     "npm:pi-lumo",
-    "/mnt/black-glass/Git-projects/pi-workflow"
+    "git:http://sellars:8082/git/pi-workflow.git@main"
   ],
   "lastChangelogVersion": "0.79.8",
   "defaultProvider": "deepseek",

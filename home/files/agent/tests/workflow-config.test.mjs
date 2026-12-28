@@ -290,7 +290,7 @@ describe("comment-review prompt", () => {
   it("names the comment-report CLI path and dispatches comment-reviewer", () => {
     assert.match(
       body,
-      /\/mnt\/black-glass\/Git-projects\/pi-workflow\/bin\/comment-report\.ts/,
+      /\/home\/thebeardbe\/\.pi\/agent\/git\/sellars\/git\/pi-workflow\/bin\/comment-report\.ts/,
       "comment-review.md must reference the comment-report CLI path",
     );
     assert.match(body, /comment-reviewer/);
@@ -301,13 +301,13 @@ describe("comment-review prompt", () => {
 describe("agent settings.json", () => {
   const settings = JSON.parse(readAgent(SETTINGS_JSON));
 
-  it("keeps the existing packages and includes the pi-workflow local path", () => {
+  it("keeps the existing packages and includes the pi-workflow git source", () => {
     assert.ok(Array.isArray(settings.packages), "packages must be an array");
     for (const expected of [
       "npm:pi-web-access",
       "npm:@upstash/context7-pi",
       "npm:pi-lumo",
-      "/mnt/black-glass/Git-projects/pi-workflow",
+      "git:http://sellars:8082/git/pi-workflow.git@main",
     ]) {
       assert.ok(
         settings.packages.includes(expected),
@@ -438,7 +438,7 @@ describe("pre-push hook", () => {
     if (skipWithoutRepo(t)) return;
     const hook = fs.readFileSync(PRE_PUSH, "utf8");
     assert.match(hook, /push-gate\.ts/);
-    assert.match(hook, /\/mnt\/black-glass\/Git-projects\/pi-workflow\/bin\/push-gate\.ts/);
+    assert.match(hook, /\$HOME\/\.pi\/agent\/git\/sellars\/git\/pi-workflow\/bin\/push-gate\.ts/);
     assert.match(hook, /node\s+--experimental-strip-types/);
   });
 
@@ -450,14 +450,14 @@ describe("pre-push hook", () => {
     assert.match(hook, /exit 1/);
 
     // Hermetic execution: copy the hook to a temp dir and point its gate path
-    // at a guaranteed-missing temp file. The real drive and the real hook are
-    // never touched.
+    // at a guaranteed-missing temp file. The real installed gate is never
+    // touched.
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pre-push-test-"));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const missingGate = path.join(dir, "missing-push-gate.ts");
     assert.ok(!fs.existsSync(missingGate), "fixture gate path must not exist");
 
-    const originalGate = "/mnt/black-glass/Git-projects/pi-workflow/bin/push-gate.ts";
+    const originalGate = "$HOME/.pi/agent/git/sellars/git/pi-workflow/bin/push-gate.ts";
     assert.ok(hook.includes(originalGate), "hook must contain the known gate path");
     const copy = hook.replaceAll(originalGate, missingGate);
     const copyPath = path.join(dir, "pre-push");
