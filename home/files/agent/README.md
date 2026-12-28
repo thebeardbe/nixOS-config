@@ -25,6 +25,20 @@ applied.
 Do not edit the live copies under `~/.pi/agent/` directly. They are symlinks
 into the Nix store, and the next rebuild overwrites any local change.
 
+## Agents
+
+Subagents live in `agents/` and are dispatched with the `subagent` tool:
+
+- `builder` - production code, build, typecheck, lint.
+- `test-writer` - tests only, separate from the builder.
+- `reviewer` - read-only senior review and red-team.
+- `security-reviewer` - on-demand adversarial security review, read-only and
+  restricted by a role guard. It has no shell and no write access; only read,
+  grep, find and ls are allowed, and every other tool is blocked. Its
+  five-heading markdown output is prompt-enforced only, so a parent must treat a
+  response that does not match the schema as a failed review, not a pass. It is
+  not part of the `/feature` pipeline.
+
 ## Packages
 
 Pi packages are declared in `settings.json` under `packages` and installed by

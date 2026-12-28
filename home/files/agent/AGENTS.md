@@ -55,6 +55,10 @@ the `subagent` tool instead of doing everything in one head:
   task, never from the builder's summary. It does not touch production code.
 - **reviewer** - read-only senior review and red-team; enforces these guidelines
   and reports findings by severity (runs a stronger model).
+- **security-reviewer** - on-demand only, not part of the `/feature` pipeline:
+  read-only adversarial security review of code written by other agents. No
+  shell and no write tools; use it when a change touches auth, input handling,
+  secrets, files, network or anything exposed.
 
 Order matters: **builder first**, then **test-writer**, then run the suite,
 then **reviewer**. The builder runs before tests exist, and a role guard blocks

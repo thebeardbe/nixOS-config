@@ -16,6 +16,7 @@
      ./modules/hyprland.nix   # Window manager + keybinds + hypr ecosystem
      ./modules/umbriel.nix   # Trial compositor (nested only, Hyprland untouched)
      ./modules/waybar.nix     # Status bar
+     ./modules/herdr.nix      # Herdr desktop app + herdr-core backend (no TUI)
      ./modules/agent.nix      # Node.js / npm / pi-coding-agent
      ./modules/proton.nix    # Proton CLI (Mail, Drive, Calendar, Contacts) + share wrappers
      ./modules/secrets.nix   # Secret option declarations

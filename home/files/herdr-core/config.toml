@@ -1,0 +1,11 @@
+# herdr-core (hc) config, deployed by home/modules/herdr.nix.
+#
+# Panes must behave like a normal kitty tab. Kitty runs plain interactive zsh
+# (no -l), so a login shell here is a superset: it adds /etc/zprofile and
+# ~/.zprofile on top of ~/.zshrc. -i is what loads ~/.zshrc (starship, the
+# rebuild aliases, nix develop hooks); the login half supplies PATH and the
+# hm-session-vars export even when herdr-core was started by the systemd user
+# manager instead of from Hyprland.
+#
+# The list is an executable followed by separate arguments, no shell quoting.
+shell = ["zsh", "-l", "-i"]

@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { bashTouchesTests, isTestPath } from "./lib/test-content.ts";
+import { securityToolCallBlockReason } from "./lib/security-guard.ts";
 
 /**
  * agent-role-guard: enforce role boundaries for subagents.
@@ -14,6 +15,9 @@ import { bashTouchesTests, isTestPath } from "./lib/test-content.ts";
  *                Running the test suite is allowed.
  *   test-writer  may only create or edit test files; a write to any other path
  *                is blocked so production code stays with the builder.
+ *   security-reviewer  is strictly read-only through an allow-list: only read,
+ *                grep, find and ls are allowed. Every other tool, including
+ *                bash, write, edit and unknown tools, is blocked by default.
  *
  * Config (environment):
  *   PI_ROLE_GUARD=off   disable
@@ -27,6 +31,7 @@ const OFF = ["off", "0", "false"].includes((process.env.PI_ROLE_GUARD ?? "").tri
 
 const BUILDER = "builder";
 const TEST_WRITER = "test-writer";
+const SECURITY_REVIEWER = "security-reviewer";
 
 function blockBuilder(reason: string) {
   return {
@@ -52,10 +57,27 @@ function hasExplicitPath(value: unknown): boolean {
   return typeof value === "string" && value.trim() !== "";
 }
 
+function blockSecurityReviewer(reason: string) {
+  return {
+    block: true,
+    reason:
+      `Role guard (security-reviewer): ${reason}\n` +
+      `The security-reviewer is strictly read-only and must not change state or reach the network. ` +
+      `Report the finding instead of running the command.`,
+  };
+}
+
 export default function (pi: ExtensionAPI) {
-  if (OFF || (ROLE !== BUILDER && ROLE !== TEST_WRITER)) return;
+  if (OFF || (ROLE !== BUILDER && ROLE !== TEST_WRITER && ROLE !== SECURITY_REVIEWER)) return;
 
   pi.on("tool_call", async (event) => {
+    // The security-reviewer is strictly read-only via an allow-list.
+    if (ROLE === SECURITY_REVIEWER) {
+      const reason = securityToolCallBlockReason(event.toolName, event.input);
+      if (reason) return blockSecurityReviewer(reason);
+      return;
+    }
+
     // The test-writer owns the tests: it may only write test files.
     if (ROLE === TEST_WRITER) {
       if (isToolCallEventType("edit", event) || isToolCallEventType("write", event)) {
