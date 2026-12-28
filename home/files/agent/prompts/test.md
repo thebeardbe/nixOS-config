@@ -2,8 +2,10 @@
 description: Have the test-writer add and run tests for a change
 argument-hint: "<what to test>"
 ---
-Use the `subagent` tool (single mode, agent `test-writer`) to add and run tests
-for the following. The builder must not be involved and must not see the tests.
+Start agent `test-writer` in the background with `subagent_start` to add and
+run tests for the following. Read its result from the completion (the follow-up
+message or `subagent_wait` with the run id). The builder must not be involved
+and must not see the tests.
 
 Target: $@
 

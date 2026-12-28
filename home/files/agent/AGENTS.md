@@ -46,8 +46,12 @@ Small, unambiguous requests (typo, named rename, a question) do not need a plan.
 
 ### Delegation (use the subagents)
 
-Implementation, tests and review are separate roles in isolated contexts. Use
-the `subagent` tool instead of doing everything in one head:
+Implementation, tests and review are separate roles in isolated contexts. Start
+subagents in the background with the `subagent_start` tool instead of doing
+everything in one head, and read the result from the completion (the follow-up
+message headed with the run id, agent and outcome, or `subagent_wait` with the
+run id). The blocking `subagent` tool stays for chain dispatch or when a
+blocking call is explicitly wanted:
 
 - **builder** - production code, build, typecheck, lint. It must never receive
   test code, test names, or test output.

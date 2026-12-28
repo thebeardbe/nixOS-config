@@ -2,8 +2,9 @@
 description: Delegate an implementation task to the builder subagent
 argument-hint: "<task>"
 ---
-Use the `subagent` tool (single mode, agent `builder`) to implement this task.
-Do not implement it yourself.
+Start agent `builder` in the background with `subagent_start` to implement this
+task. Read its result from the completion (the follow-up message or
+`subagent_wait` with the run id). Do not implement it yourself.
 
 Task: $@
 
