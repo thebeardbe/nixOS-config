@@ -54,7 +54,26 @@
     hyprshot               # Screenshot tool
     wl-clipboard           # Wayland clipboard (wl-copy/wl-paste for kitty/terminal copy)
     fuzzel                 # Application launcher (Super + Space)
-    packet                 # Quick Share client for Linux (native Android Quick Share protocol)
+    # packet 0.5.3 (what nixpkgs ships) vendors bluer 0.17.3, which no longer
+    # compiles under the rustc in 27.05.20261226: E0277 "the trait bound
+    # `!: ReadAll` is not satisfied" from the zbus macro, 19 errors, and the
+    # weekly flake update fails on it. Upstream 0.7.3 is the release that
+    # carries the fixed zbus/bluer. Delete this override once nixpkgs ships
+    # >= 0.7.3 (check: nix eval --raw .#nixosConfigurations.theConstruct.pkgs.packet.version).
+    (packet.overrideAttrs (old: rec {
+      version = "0.7.3";
+      src = fetchFromGitHub {
+        owner = "nozwock";
+        repo = "packet";
+        tag = version;
+        hash = "sha256-1dSdvWScywpNlZZ+ZNK/5KH+uCfFgo/PuAf7T1yvdQA=";
+      };
+      cargoDeps = rustPlatform.fetchCargoVendor {
+        pname = "packet";
+        inherit version src;
+        hash = "sha256-jseOUOEykYBOYldY1YeuCMyB4cQSlCNthRez3rBOcy0=";
+      };
+    }))                   # Quick Share client for Linux (native Android Quick Share protocol)
     kitty                  # Terminal emulator
     hyprpaper              # Dynamic wallpaper manager
     wlogout                # Power menu
