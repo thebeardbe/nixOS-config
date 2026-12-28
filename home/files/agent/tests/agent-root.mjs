@@ -63,3 +63,36 @@ export function resolveAgentRoot(required) {
       "Set PI_AGENT_DIR to the directory holding the agent configuration.",
   );
 }
+
+/**
+ * Locate the repository checkout that contains home/home.nix.
+ *
+ * The repository-only tests (git hook deployment and dispatcher, repository
+ * .pi/settings.json, pre-push hook) need files outside the deployed agent
+ * configuration. Walk up from the test directory, the agent root candidates
+ * and the working directory until a directory containing home/home.nix is
+ * found. Returns null when the tests are running from a deployed copy with no
+ * repository checkout available.
+ *
+ * @returns {string | null} absolute repository root, or null
+ */
+export function resolveRepoRoot() {
+  const starts = [
+    import.meta.dirname,
+    process.cwd(),
+    ...agentRootCandidates(),
+  ].map((dir) => path.resolve(dir));
+
+  for (const start of starts) {
+    let current = start;
+    while (true) {
+      if (fs.existsSync(path.join(current, "home", "home.nix"))) {
+        return current;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+  return null;
+}

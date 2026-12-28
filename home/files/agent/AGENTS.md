@@ -54,11 +54,16 @@ the `subagent` tool instead of doing everything in one head:
 - **test-writer** - writes and runs the tests, derived from the source and the
   task, never from the builder's summary. It does not touch production code.
 - **reviewer** - read-only senior review and red-team; enforces these guidelines
-  and reports findings by severity (runs a stronger model).
+  and reports findings by severity (runs a stronger model). It also checks any
+  accepted assumptions recorded in `.git/pi-workflow.json` (`assumedQuestions`)
+  against the implementation; a wrong assumption is a finding.
 - **security-reviewer** - on-demand only, not part of the `/feature` pipeline:
   read-only adversarial security review of code written by other agents. No
   shell and no write tools; use it when a change touches auth, input handling,
   secrets, files, network or anything exposed.
+- **comment-reviewer** - on-demand only, not part of the `/feature` pipeline:
+  read-only comment review with no shell and no write tools, invoked by
+  `/comment-review`.
 
 Order matters: **builder first**, then **test-writer**, then run the suite,
 then **reviewer**. The builder runs before tests exist, and a role guard blocks
@@ -70,8 +75,34 @@ chain step that feeds `{previous}` into the builder, so phrase every builder tas
 as behaviour only. Naming a location or the runner command is allowed. Do not
 fix the builder's or the reviewer's work yourself unless the user asks.
 
-Quick commands: `/feature <task>` (full pipeline), `/build`, `/test`, `/review`.
-Prefer delegating anything larger than a typo over editing directly.
+Quick commands: `/feature <task>` (full pipeline) and `/plan` come from the
+pi-workflow package; local prompts are `/build`, `/test`, `/review`, `/fix` and
+`/comment-review`. Prefer delegating anything larger than a typo over editing
+directly.
+
+### Workflow v2 and comments
+
+- **Workflow.** The orchestrator (main session) investigates read-only, writes
+  its plan to `.pi/notes/plan.md` in the project, asks the user every unknown
+  with `ask_user` (no silent assumptions), records each answer in the note, and
+  waits for the human to run `/workflow approve` (all answered) or
+  `/workflow proceed` (accept open questions as assumptions). The orchestrator
+  may write only in `<project>/.pi/notes/`, `~/Documents/agent-notes/` and
+  `/tmp/`, plus one-line edits through `/fix`; its shell access is limited to
+  read-only inspection utilities, the declared `workflow.testCommand` and
+  `git add`/`commit`/`push`. Typecheck, lint and build run through the builder;
+  tests run through the test-writer. Source changes go through the builder
+  subagent, enforced by the orchestrator guard.
+- **Pipeline.** builder, then commit the stage; test-writer, then commit the
+  stage; the suite must be green; reviewer only after green tests for HEAD; a
+  rejection goes back to the builder naming the report path; loop until green
+  and approved.
+- **Comments.** Follow the `comment-discipline` skill from the pi-workflow
+  package. Comments never reach code lines per file; inline comments 10 percent
+  target, 15 percent alarm; at most 2 consecutive inline lines and 6 consecutive
+  doc lines; history, commented-out code, banners and issue-less TODOs are
+  deleted. The comment-guard extension blocks on write for builder and
+  test-writer; `/comment-review` runs the semantic review.
 
 ## 2. New project: agree the stack first
 
@@ -160,6 +191,10 @@ Self-review: `code-review-guard` skill (`audit.sh`).
 
 ## 8. Tests and documentation
 
+- Every project gets a test suite; projects that adopt the pipeline declare
+  `workflow.testCommand` in `.pi/settings.json`. A repo only enters the workflow
+  once it has a plan note (`.pi/notes/plan.md`); a bare `testCommand` entry does
+  not gate pushes.
 - Every non-trivial rule gets a unit test; new extracted modules get their own
   test file, not only the smoke test.
 - Test negative cases (hostile input, expiry, concurrency, empty data).
@@ -171,6 +206,8 @@ Self-review: `code-review-guard` skill (`audit.sh`).
 ## 9. Git, versions and releases
 
 - Atomic, descriptive commits; push at milestones, not per micro-edit.
+- Push only when the pre-push gate allows: approving verdict for the pushed
+  commit and green tests.
 - Version bumps are atomic across every file that declares the version; never a
   partial bump.
 - Before committing: `git status`, review the diff, no secrets, no scratch, no

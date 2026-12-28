@@ -1,5 +1,17 @@
 { config, lib, pkgs, theme, ... }:
 
+let
+  gitHookNames = [
+    "applypatch-msg" "pre-applypatch" "post-applypatch" "pre-commit"
+    "pre-merge-commit" "prepare-commit-msg" "commit-msg" "post-commit"
+    "pre-rebase" "post-checkout" "post-merge" "pre-push" "pre-receive"
+    "update" "proc-receive" "post-receive" "post-update"
+    "reference-transaction" "push-to-checkout" "pre-auto-gc"
+    "post-rewrite" "sendemail-validate" "fsmonitor-watchman"
+    "p4-changelist" "p4-prepare-changelist" "p4-post-changelist"
+    "p4-pre-submit" "post-index-change"
+  ];
+in
 {
   # Import all program/config modules — each one enables+configures a specific tool
   imports = [
@@ -31,7 +43,13 @@
 
   home.file = {
     ".screenrc".source = ./files/screenrc;
-  };
+  } // lib.listToAttrs (map (hook: {
+    name = ".config/git/hooks/${hook}";
+    value = {
+      source = ./files/git-hooks/pre-push;
+      executable = true;
+    };
+  }) gitHookNames);
 
   # The main Hyprland config is deployed as a real file, not a home-manager
   # symlink.
@@ -114,6 +132,7 @@
         name = "TheBeardBE";
         email = "bunker@achter.be";
       };
+      core.hooksPath = "~/.config/git/hooks";
     };
     # No sshCommand needed here — SSH config above handles the correct key
   };

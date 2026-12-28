@@ -31,13 +31,36 @@ Subagents live in `agents/` and are dispatched with the `subagent` tool:
 
 - `builder` - production code, build, typecheck, lint.
 - `test-writer` - tests only, separate from the builder.
-- `reviewer` - read-only senior review and red-team.
+- `reviewer` - read-only senior review and red-team, restricted by a role
+  guard: only read-only inspection shell commands, read-only git subcommands
+  and the repo's configured test command are allowed, and writes are limited to
+  `.pi/reviews/`.
 - `security-reviewer` - on-demand adversarial security review, read-only and
   restricted by a role guard. It has no shell and no write access; only read,
   grep, find and ls are allowed, and every other tool is blocked. Its
   five-heading markdown output is prompt-enforced only, so a parent must treat a
   response that does not match the schema as a failed review, not a pass. It is
   not part of the `/feature` pipeline.
+- `comment-reviewer` - read-only comment review with no shell and no write
+  access. It applies the comment discipline rules to a supplied report and
+  returns delete, compress, keep and borderline findings. Invoked by the
+  `/comment-review` prompt.
+
+## Prompts
+
+Local prompt templates live in `prompts/` and are invoked as slash commands:
+
+- `build` (`/build <task>`) - delegate implementation to the builder.
+- `test` (`/test <what>`) - have the test-writer add and run tests.
+- `review` (`/review [scope]`) - dispatch the reviewer on the current change.
+- `fix` (`/fix <what>`) - one-line fix made directly by the orchestrator, then
+  tests and one commit. It never pushes.
+- `comment-review` (`/comment-review [scope]`) - run the comment report for the
+  scope or the current change and dispatch `comment-reviewer`. It makes no
+  edits.
+
+`/feature` and `/plan` come from the pi-workflow package now, not from a local
+template, so they always match the package's current instructions.
 
 ## Packages
 
@@ -51,18 +74,22 @@ linked by home-manager:
   (`lumo-lite`, `lumo-max`, `apertus-15`), source in `~/Projects/pi-lumo` at
   <https://github.com/thebeardbe/pi-lumo>. It needs a Lumo API key in
   `auth.json`, which `/login` stores per machine.
+- `/mnt/black-glass/Git-projects/pi-workflow` - local checkout of the
+  `pi-workflow` package on the permanent SATA mount. Loads the `comment-guard`,
+  `test-guard`, `workflow-gate` and `orchestrator-guard` extensions and the
+  `comment-discipline` and `workflow-discipline` skills.
 
 ## Runtime state is intentionally unmanaged
 
 The following paths stay writable on each machine and are deliberately not
 copied into this repository or linked by home-manager:
 
-- `sessions/` — per-machine agent session history
-- `npm/` — npm runtime cache and prefix
-- `git/` — pi runtime git data
-- `auth.json` — per-machine credentials
-- `models-store.json` — per-machine model state
-- `trust.json` — per-machine trust state
+- `sessions/` - per-machine agent session history
+- `npm/` - npm runtime cache and prefix
+- `git/` - pi runtime git data
+- `auth.json` - per-machine credentials
+- `models-store.json` - per-machine model state
+- `trust.json` - per-machine trust state
 
 Add a file or directory to `home/modules/agent.nix` only when it is
 configuration that should be identical across hosts.

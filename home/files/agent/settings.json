@@ -2,7 +2,8 @@
   "packages": [
     "npm:pi-web-access",
     "npm:@upstash/context7-pi",
-    "npm:pi-lumo"
+    "npm:pi-lumo",
+    "/mnt/black-glass/Git-projects/pi-workflow"
   ],
   "lastChangelogVersion": "0.79.8",
   "defaultProvider": "deepseek",

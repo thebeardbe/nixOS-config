@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
+import { isMutatingBash } from "./lib/bash-mutation.ts";
 
 /**
  * plan-gate: make the agent propose before it builds.
@@ -15,64 +16,6 @@ import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
  */
 
 const OFF = ["off", "0", "false"].includes((process.env.PI_PLAN_GATE ?? "").toLowerCase());
-
-// Output redirection to a file is a mutation. `2>&1`, process substitution
-// `>(...)`, and the comparison operators inside `[[ ]]`, `(( ))` and `[ ]` are
-// not, so strip those first and reject a `>` followed by `&`, `(` or `=`.
-const REDIRECT = /(^|[\s\w])>>?\s*(?!&)(?![<(=])/;
-
-// Verbs that create, remove, copy or move files.
-const FILE_VERBS = new Set(["rm", "rmdir", "cp", "mv", "mkdir", "touch", "tee"]);
-// `git` subcommands that change the index, working tree or repo state.
-const GIT_VERBS = new Set(["add", "stage", "commit", "init", "rm", "mv"]);
-// Package-manager subcommands that change installed packages (not `run`/`test`).
-const PKG_VERBS = new Set(["i", "ci", "install", "add", "init", "create"]);
-const PKG_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
-// Wrappers and shell keywords that run the real command that follows them.
-const WRAPPERS = new Set([
-  "sudo", "doas", "command", "env", "nohup", "time", "nice", "xargs",
-  "if", "then", "elif", "else", "while", "until", "do", "!", "{",
-]);
-
-/** First real command word of a simple command, skipping `VAR=x` and wrappers. */
-function firstVerb(part: string): { verb: string; rest: string[] } {
-  const tokens = part.trim().split(/\s+/).filter(Boolean);
-  let i = 0;
-  while (
-    i < tokens.length &&
-    (WRAPPERS.has(tokens[i]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]))
-  ) {
-    i++;
-  }
-  return { verb: tokens[i] ?? "", rest: tokens.slice(i + 1) };
-}
-
-/** True when the shell command would change files or repo state. */
-function isMutatingBash(command: string): boolean {
-  const cmd = String(command ?? "");
-  if (!cmd.trim()) return false;
-
-  const withoutComparisons = cmd
-    .replace(/\[\[[\s\S]*?\]\]/g, " ")
-    .replace(/\(\([\s\S]*?\)\)/g, " ")
-    .replace(/\[[^\]]*\]/g, " ");
-  if (REDIRECT.test(withoutComparisons)) return true;
-
-  for (const part of cmd.split(/[;&|\n]+/)) {
-    const { verb, rest } = firstVerb(part);
-    if (!verb) continue;
-    const sub = rest[0] ?? "";
-    if (FILE_VERBS.has(verb)) return true;
-    if (verb === "git" && GIT_VERBS.has(sub)) return true;
-    if (PKG_MANAGERS.has(verb) && PKG_VERBS.has(sub)) return true;
-    if ((verb === "pip" || /^pip[0-9.]+$/.test(verb)) && sub === "install") return true;
-    if (verb === "poetry" && sub === "add") return true;
-    if (verb === "cargo" && (sub === "new" || sub === "add")) return true;
-    if (verb === "go" && sub === "mod" && rest[1] === "init") return true;
-    if (verb === "npx" && (sub === "create" || sub.startsWith("create-"))) return true;
-  }
-  return false;
-}
 
 function actionLabel(event: { toolName: string; input: Record<string, unknown> }): string {
   if (event.toolName === "edit" || event.toolName === "write") {

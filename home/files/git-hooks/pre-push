@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Chain the repository's own hook, then run the pi-workflow gate on pre-push.
+set -uo pipefail
+
+hook_name="$(basename "$0")"
+gate="/mnt/black-glass/Git-projects/pi-workflow/bin/push-gate.ts"
+
+common_dir="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+if [ -z "$common_dir" ]; then
+  common_dir="$(git rev-parse --git-dir 2>/dev/null || true)"
+fi
+if [ -z "$common_dir" ]; then
+  exit 0
+fi
+case "$common_dir" in
+  /*) ;;
+  *) common_dir="$(pwd)/$common_dir" ;;
+esac
+repo_hook="$common_dir/hooks/$hook_name"
+
+if [ "$hook_name" != "pre-push" ]; then
+  if [ -x "$repo_hook" ]; then
+    "$repo_hook" "$@"
+    exit $?
+  fi
+  exit 0
+fi
+
+stdin_file="$(mktemp "${TMPDIR:-/tmp}/git-pre-push-stdin.XXXXXX")"
+trap 'rm -f "$stdin_file"' EXIT
+if [ ! -t 0 ]; then
+  cat > "$stdin_file"
+fi
+
+if [ -x "$repo_hook" ]; then
+  "$repo_hook" "$@" < "$stdin_file"
+  repo_status=$?
+  if [ "$repo_status" -ne 0 ]; then
+    exit "$repo_status"
+  fi
+fi
+
+if [ ! -f "$gate" ]; then
+  printf '%s\n' "pi-workflow push gate not found at $gate; refusing to push (is the drive mounted?)" >&2
+  exit 1
+fi
+
+node --experimental-strip-types "$gate" "$@" < "$stdin_file"
+exit $?

@@ -1,0 +1,5 @@
+{
+  "workflow": {
+    "testCommand": "node --test --experimental-strip-types home/files/agent/tests/*.test.mjs"
+  }
+}
