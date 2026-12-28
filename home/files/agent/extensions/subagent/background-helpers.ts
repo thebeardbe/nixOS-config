@@ -7,7 +7,7 @@
 
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import type { AgentScope } from "./agents.ts";
-import type { BackgroundRun, BackgroundRunMode, BackgroundRunRegistry } from "./background-registry.ts";
+import { countFailedResults, type BackgroundRun, type BackgroundRunMode, type BackgroundRunRegistry } from "./background-registry.ts";
 import type { SingleResult } from "./results.ts";
 import { buildParallelSummary, buildSingleSummary } from "./summary.ts";
 
@@ -61,6 +61,28 @@ export function summarizeRun(run: BackgroundRun): string {
 		return result ? buildSingleSummary(result).text : "(no output)";
 	}
 	return buildParallelSummary(run.results);
+}
+
+/**
+ * One-line attribution header for a finished background run's follow-up
+ * message. Input is the finished BackgroundRun (id, mode, agents, state and
+ * results); returns the run id, agent names and outcome (completed, failed,
+ * cancelled or completed with N failure(s)), without any summary body.
+ */
+export function formatBackgroundFollowUpHeader(run: BackgroundRun): string {
+	const agents = run.agents.length > 0 ? run.agents.join(", ") : "unknown";
+	const subject = `Background subagent ${run.id} (${agents})`;
+	if (run.state === "cancelled") return `${subject} cancelled:`;
+	if (run.state === "failed") {
+		const failedCount = countFailedResults(run.results);
+		// Parallel runs report partial failures alongside the completed wording.
+		if (run.mode === "parallel" && failedCount > 0) {
+			const failures = failedCount === 1 ? "1 failure" : `${failedCount} failures`;
+			return `${subject} completed with ${failures}:`;
+		}
+		return `${subject} failed:`;
+	}
+	return `${subject} completed:`;
 }
 
 export function runDetails(run: BackgroundRun): BackgroundRunDetails {

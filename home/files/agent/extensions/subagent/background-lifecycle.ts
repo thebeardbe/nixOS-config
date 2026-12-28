@@ -1,59 +1,11 @@
 /**
- * Run lifecycle, waiter tracking and announcement for background subagents.
- *
- * No pi runtime imports and no child processes: unit tests can drive this with
- * a stub sink, a fake clock and a BackgroundRunRegistry.
- *
- * Factory:
- *   createBackgroundLifecycle({ sink, clock, registry })
- *     sink      { emit(eventName, payload), sendMessage(message, options) }
- *               emit receives ("subagent:completed", payload) for a finished
- *               run; sendMessage receives the follow-up custom message and
- *               { deliverAs: "followUp", triggerTurn: true }.
- *     clock     () => number, supplies every finishedAt timestamp.
- *     registry  BackgroundRunRegistry holding run state.
- *
- * Returned operations:
- *   start(input: StartBackgroundRunInput)
- *     Starts a run in the registry and attaches a fresh AbortController.
- *     Returns { ok: true, run, controller } or { ok: false, reason }.
- *   registerController(runId, controller)
- *     Attaches or replaces the AbortController for a known run. Returns false
- *     when the run is unknown.
- *   getController(runId)
- *     The controller currently attached to a run, if any.
- *   requestCancel(runId)
- *     Aborts the run's controller without recording a terminal state, so a
- *     completion whose results have already arrived can still win. Returns
- *     true when a controller was aborted, false for unknown or finished runs
- *     and for a running run with no controller.
- *   recordOutcome(runId, outcome)
- *     The single terminal-state writer. outcome is either
- *       { state: "completed" | "failed", results: SingleResult[] }
- *       | { state: "cancelled" }
- *     Completed/failed outcomes store results and let the registry derive the
- *     final state from them. A call for an unknown or already terminal run is
- *     ignored, so each run finishes exactly once. On success it removes the
- *     controller, resolves waiters, announces the run (unless shut down) and
- *     returns the finished run.
- *   waitForRun(runId)
- *     Returns { promise, dispose }. promise resolves once the run is no longer
- *     running, and immediately when the run is unknown or already finished.
- *     dispose removes only this wait registration, leaving concurrent waits on
- *     the same run registered.
- *   notifyWaiters(runId)
- *     Resolves and clears every waiter currently registered for a run.
- *   announce(run)
- *     Emits the event and sends the follow-up message for a finished run at
- *     most once. No-op for running runs, after shutdown, or for a run already
- *     announced.
- *   shutdown()
- *     Permanently suppresses announcements, aborts every active run, records
- *     each active run as cancelled and resolves its waiters.
+ * Pure lifecycle: state transitions, waiters, announcements and shutdown, with
+ * no pi runtime imports or child processes. announce() emits once per finished
+ * run; shutdown() suppresses later announcements and cancels active runs.
  */
 
 import type { SubagentCompletedEvent } from "./background-helpers.ts";
-import { summarizeRun } from "./background-helpers.ts";
+import { formatBackgroundFollowUpHeader, summarizeRun } from "./background-helpers.ts";
 import type {
 	BackgroundRun,
 	BackgroundRunRegistry,
@@ -63,6 +15,7 @@ import type { SingleResult } from "./results.ts";
 
 export const SUBAGENT_COMPLETED_EVENT = "subagent:completed";
 export const BACKGROUND_MESSAGE_TYPE = "subagent.background";
+const HEADER_BODY_SEPARATOR = "\n\n";
 
 export interface BackgroundFollowUpMessage {
 	customType: typeof BACKGROUND_MESSAGE_TYPE;
@@ -196,10 +149,12 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions): 
 			results: run.results,
 		};
 		sink.emit(SUBAGENT_COMPLETED_EVENT, payload);
+		const header = formatBackgroundFollowUpHeader(run);
+		const body = summarizeRun(run);
 		sink.sendMessage(
 			{
 				customType: BACKGROUND_MESSAGE_TYPE,
-				content: summarizeRun(run),
+				content: `${header}${HEADER_BODY_SEPARATOR}${body}`,
 				display: true,
 				details: payload,
 			},

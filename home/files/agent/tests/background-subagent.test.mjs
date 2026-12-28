@@ -38,6 +38,7 @@ const {
   clampTimeout,
   makeFailedResult,
   summarizeRun,
+  formatBackgroundFollowUpHeader,
   runDetails,
   detailsForIds,
   backgroundToolResult,
@@ -703,6 +704,16 @@ describe("background helpers", () => {
     assert.equal(summarizeRun(registry.get(run.id)), "Cancelled bg-1");
   });
 
+  it("summarizeRun carries no follow-up header prefix", () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startedRun(registry);
+    registry.complete(run.id, [makeResult({ messages: [assistantMessage("plain body")] })], 2_000);
+    const text = summarizeRun(registry.get(run.id));
+    assert.equal(text, "plain body");
+    assert.equal(text.includes("Background subagent"), false);
+    assert.equal(text.includes("bg-1"), false);
+  });
+
   it("summarizeRun falls back to (no output) for a single run with no results", () => {
     const registry = new BackgroundRunRegistry();
     const run = startedRun(registry);
@@ -802,5 +813,116 @@ describe("background helpers", () => {
     const a = startedRun(registry, { startedAt: 1 });
     const b = startedRun(registry, { startedAt: 2 });
     assert.equal(knownIdsText(registry), `${b.id}, ${a.id}`);
+  });
+});
+
+describe("formatBackgroundFollowUpHeader", () => {
+  const headerFor = (registry, id) => formatBackgroundFollowUpHeader(registry.get(id));
+
+  it("names the run and agent for a completed single run", () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startedRun(registry);
+    registry.complete(run.id, [makeResult()], 2_000);
+    assert.equal(headerFor(registry, run.id), "Background subagent bg-1 (scout) completed:");
+  });
+
+  it("reports failed for a failed single run without a failure count", () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startedRun(registry);
+    registry.complete(run.id, [makeFailed()], 2_000);
+    assert.equal(headerFor(registry, run.id), "Background subagent bg-1 (scout) failed:");
+  });
+
+  it("reports cancelled for a cancelled run", () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startedRun(registry, { mode: "parallel", agents: ["alpha", "beta"] });
+    registry.cancel(run.id, 2_000);
+    assert.equal(
+      headerFor(registry, run.id),
+      "Background subagent bg-1 (alpha, beta) cancelled:",
+    );
+  });
+
+  it("joins every parallel agent name", () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startedRun(registry, { mode: "parallel", agents: ["alpha", "beta", "gamma"] });
+    registry.complete(run.id, [makeResult({ agent: "alpha" })], 2_000);
+    assert.equal(
+      headerFor(registry, run.id),
+      "Background subagent bg-1 (alpha, beta, gamma) completed:",
+    );
+  });
+
+  it("words a partial parallel failure with the failure count", () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startedRun(registry, { mode: "parallel", agents: ["alpha", "beta"] });
+    registry.complete(run.id, [makeResult({ agent: "alpha" }), makeFailed({ agent: "beta" })], 2_000);
+    assert.equal(
+      headerFor(registry, run.id),
+      "Background subagent bg-1 (alpha, beta) completed with 1 failure:",
+    );
+  });
+
+  it("pluralizes the failure count when every parallel task fails", () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startedRun(registry, { mode: "parallel", agents: ["alpha", "beta", "gamma"] });
+    registry.complete(
+      run.id,
+      [
+        makeResult({ agent: "alpha" }),
+        makeFailed({ agent: "beta" }),
+        makeFailed({ agent: "gamma" }),
+      ],
+      2_000,
+    );
+    assert.equal(
+      headerFor(registry, run.id),
+      "Background subagent bg-1 (alpha, beta, gamma) completed with 2 failures:",
+    );
+  });
+
+  it("uses the plain completed wording for a parallel run with no failures", () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startedRun(registry, { mode: "parallel", agents: ["alpha", "beta"] });
+    registry.complete(
+      run.id,
+      [makeResult({ agent: "alpha" }), makeResult({ agent: "beta" })],
+      2_000,
+    );
+    assert.equal(headerFor(registry, run.id), "Background subagent bg-1 (alpha, beta) completed:");
+  });
+
+  it("falls back to unknown when the run has no agent names", () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startedRun(registry, { mode: "parallel", agents: [] });
+    registry.complete(run.id, [], 2_000);
+    assert.equal(headerFor(registry, run.id), "Background subagent bg-1 (unknown) completed:");
+  });
+
+  it("is a single line that ends with a colon and omits the summary body", () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startedRun(registry, { mode: "parallel", agents: ["alpha", "beta"] });
+    registry.complete(
+      run.id,
+      [makeResult({ agent: "alpha" }), makeFailed({ agent: "beta", errorMessage: "kaput" })],
+      2_000,
+    );
+    const stored = registry.get(run.id);
+    const header = formatBackgroundFollowUpHeader(stored);
+    assert.equal(/[\r\n]/.test(header), false, "header must be one line");
+    assert.equal(header.endsWith(":"), true);
+    assert.equal(header.includes("Parallel:"), false);
+    assert.equal(header.includes("kaput"), false);
+    assert.equal(header.includes(summarizeRun(stored)), false);
+  });
+
+  it("passes unicode agent names through unchanged", () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startedRun(registry, { mode: "parallel", agents: ["h\u00e9llo \u{1F680}", "\u4e16\u754c"] });
+    registry.complete(run.id, [], 2_000);
+    assert.equal(
+      headerFor(registry, run.id),
+      "Background subagent bg-1 (h\u00e9llo \u{1F680}, \u4e16\u754c) completed:",
+    );
   });
 });

@@ -23,7 +23,10 @@ Its parameter names, output text and `details` shape
   `pi.events` with `{runId, mode, agentScope, projectAgentsDir, results}`
   (`results` is the same `SingleResult[]` as the foreground tool), and one
   follow-up message (`customType: "subagent.background"`, `deliverAs:
-  "followUp"`, `triggerTurn: true`) wakes an idle orchestrator.
+  "followUp"`, `triggerTurn: true`) wakes an idle orchestrator. The message
+  starts with a header naming the run id, agent(s) and outcome (completed,
+  failed, cancelled or completed with N failure(s)), followed by the
+  foreground-equivalent summary text.
 - `subagent_wait` blocks until a run (or every active one) finishes, returns
   the foreground summary text, and times out without leaving waiters behind.
 - `subagent_cancel` aborts the child; the launch path remains the single writer

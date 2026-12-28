@@ -28,6 +28,10 @@ const { BackgroundRunRegistry } = await load(
   path.join("extensions", "subagent", "background-registry.ts"),
 );
 
+const { formatBackgroundFollowUpHeader, summarizeRun } = await load(
+  path.join("extensions", "subagent", "background-helpers.ts"),
+);
+
 const ZERO_USAGE = {
   input: 0,
   output: 0,
@@ -229,11 +233,76 @@ describe("recordOutcome: completed", () => {
     assert.equal(message.type, "message");
     assert.equal(message.message.customType, "subagent.background");
     assert.equal(message.message.display, true);
-    assert.equal(message.message.content, "hello");
+    assert.equal(message.message.content, "Background subagent bg-1 (scout) completed:\n\nhello");
     assert.deepEqual(message.message.details, payload);
     assert.deepEqual(message.options, FOLLOW_UP_OPTIONS);
     assert.equal(emitCalls(sink).length, 1);
     assert.equal(messageCalls(sink).length, 1);
+  });
+
+  it("prefixes the follow-up content with the header and a blank line, then the summary body", () => {
+    const { lifecycle, sink, registry } = setup();
+    const started = startRun(lifecycle);
+    const results = [makeResult({ messages: [assistantMessage("the body")] })];
+    lifecycle.recordOutcome(started.run.id, { state: "completed", results });
+    const finished = registry.get("bg-1");
+    const content = messageCalls(sink)[0].message.content;
+    const header = formatBackgroundFollowUpHeader(finished);
+    const body = summarizeRun(finished);
+
+    assert.equal(header, "Background subagent bg-1 (scout) completed:");
+    assert.equal(body, "the body");
+    assert.equal(content, `${header}\n\n${body}`);
+    assert.equal(content.startsWith("Background subagent "), true);
+    const [firstLine, ...rest] = content.split("\n");
+    assert.equal(firstLine, header);
+    assert.match(firstLine, /:$/);
+    assert.equal(rest[0], "");
+    assert.equal(rest.slice(1).join("\n"), body);
+  });
+
+  it("uses the partial-failure header wording for a parallel run", () => {
+    const { lifecycle, sink } = setup();
+    const started = startRun(lifecycle, {
+      mode: "parallel",
+      agents: ["alpha", "beta"],
+    });
+    const results = [
+      makeResult({ agent: "alpha", messages: [assistantMessage("ok")] }),
+      makeFailed({ agent: "beta", errorMessage: "kaput" }),
+    ];
+    lifecycle.recordOutcome(started.run.id, { state: "failed", results });
+    const content = messageCalls(sink)[0].message.content;
+    const [header, ...rest] = content.split("\n\n");
+
+    assert.equal(header, "Background subagent bg-1 (alpha, beta) completed with 1 failure:");
+    assert.match(rest.join("\n\n"), /^Parallel: 1\/2 succeeded/);
+    assert.equal(content, `${header}\n\n${rest.join("\n\n")}`);
+  });
+
+  it("counts every failure for a fully failed parallel run", () => {
+    const { lifecycle, sink } = setup();
+    const started = startRun(lifecycle, { mode: "parallel", agents: ["alpha", "beta"] });
+    const results = [makeFailed({ agent: "alpha" }), makeFailed({ agent: "beta" })];
+    lifecycle.recordOutcome(started.run.id, { state: "failed", results });
+    const [header, body] = messageCalls(sink)[0].message.content.split("\n\n");
+
+    assert.equal(header, "Background subagent bg-1 (alpha, beta) completed with 2 failures:");
+    assert.match(body, /^Parallel: 0\/2 succeeded/);
+  });
+
+  it("uses the plain completed header for a fully successful parallel run", () => {
+    const { lifecycle, sink } = setup();
+    const started = startRun(lifecycle, { mode: "parallel", agents: ["alpha", "beta"] });
+    const results = [
+      makeResult({ agent: "alpha" }),
+      makeResult({ agent: "beta", messages: [assistantMessage("both fine")] }),
+    ];
+    lifecycle.recordOutcome(started.run.id, { state: "completed", results });
+    const [header, body] = messageCalls(sink)[0].message.content.split("\n\n");
+
+    assert.equal(header, "Background subagent bg-1 (alpha, beta) completed:");
+    assert.match(body, /^Parallel: 2\/2 succeeded/);
   });
 
   it("carries mode, scope and project agents dir into the payload", () => {
@@ -267,7 +336,10 @@ describe("recordOutcome: completed", () => {
     assert.deepEqual(registry.get("bg-1").results, []);
     assert.equal(emitCalls(sink).length, 1);
     assert.equal(messageCalls(sink).length, 1);
-    assert.equal(messageCalls(sink)[0].message.content, "(no output)");
+    assert.equal(
+      messageCalls(sink)[0].message.content,
+      "Background subagent bg-1 (scout) completed:\n\n(no output)",
+    );
   });
 
   it("passes unicode result output through the payload untouched", () => {
@@ -276,7 +348,10 @@ describe("recordOutcome: completed", () => {
     const text = "héllo \u{1F680} \u4e16\u754c";
     const results = [makeResult({ messages: [assistantMessage(text)] })];
     lifecycle.recordOutcome(started.run.id, { state: "completed", results });
-    assert.equal(messageCalls(sink)[0].message.content, text);
+    assert.equal(
+      messageCalls(sink)[0].message.content,
+      `Background subagent bg-1 (scout) completed:\n\n${text}`,
+    );
     assert.equal(emitCalls(sink)[0].payload.results[0].messages[0].content[0].text, text);
   });
 });
@@ -300,7 +375,10 @@ describe("recordOutcome: failed", () => {
     assert.equal(messages.length, 1);
     assert.equal(emits[0].eventName, "subagent:completed");
     assert.deepEqual(emits[0].payload.results, results);
-    assert.equal(messages[0].message.content, "Agent error: boom");
+    assert.equal(
+      messages[0].message.content,
+      "Background subagent bg-1 (scout) failed:\n\nAgent error: boom",
+    );
     assert.deepEqual(messages[0].message.details, emits[0].payload);
     assert.deepEqual(messages[0].options, FOLLOW_UP_OPTIONS);
   });
@@ -329,7 +407,10 @@ describe("recordOutcome: cancelled", () => {
       projectAgentsDir: null,
       results: [],
     });
-    assert.equal(messages[0].message.content, "Cancelled bg-1");
+    assert.equal(
+      messages[0].message.content,
+      "Background subagent bg-1 (scout) cancelled:\n\nCancelled bg-1",
+    );
     assert.equal(messages[0].message.display, true);
     assert.equal(messages[0].message.customType, "subagent.background");
     assert.deepEqual(messages[0].message.details, emits[0].payload);
@@ -407,7 +488,10 @@ describe("requestCancel", () => {
     assert.deepEqual(registry.get("bg-1").results, results);
     assert.equal(emitCalls(sink).length, 1);
     assert.equal(messageCalls(sink).length, 1);
-    assert.equal(messageCalls(sink)[0].message.content, "finished anyway");
+    assert.equal(
+      messageCalls(sink)[0].message.content,
+      "Background subagent bg-1 (scout) completed:\n\nfinished anyway",
+    );
   });
 
   it("a later failed outcome wins the cancel race", () => {
@@ -613,7 +697,10 @@ describe("announce", () => {
 
     assert.equal(emitCalls(sink).length, 1);
     assert.equal(messageCalls(sink).length, 1);
-    assert.equal(messageCalls(sink)[0].message.content, "standalone");
+    assert.equal(
+      messageCalls(sink)[0].message.content,
+      "Background subagent bg-1 (scout) completed:\n\nstandalone",
+    );
     assert.deepEqual(messageCalls(sink)[0].message.details, emitCalls(sink)[0].payload);
     assert.equal(sink.calls[0].type, "emit");
     assert.equal(sink.calls[1].type, "message");
