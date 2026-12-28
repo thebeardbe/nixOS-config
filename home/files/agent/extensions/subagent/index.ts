@@ -16,7 +16,9 @@
 
 import * as path from "node:path";
 import { CONFIG_DIR_NAME, type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
-import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
+import { type AgentScope, discoverAgents } from "./agents.ts";
+import { registerBackgroundTools } from "./background.ts";
+import { MAX_CONCURRENCY, MAX_PARALLEL_TASKS } from "./limits.ts";
 import { SubagentParams } from "./params.ts";
 import { renderCall, renderResult } from "./render.ts";
 import {
@@ -28,31 +30,9 @@ import {
 	runSingleAgent,
 	type SingleResult,
 	type SubagentDetails,
-	truncateParallelOutput,
 } from "./run.ts";
-
-const MAX_PARALLEL_TASKS = 8;
-const MAX_CONCURRENCY = 4;
-
-async function mapWithConcurrencyLimit<TIn, TOut>(
-	items: TIn[],
-	concurrency: number,
-	fn: (item: TIn, index: number) => Promise<TOut>,
-): Promise<TOut[]> {
-	if (items.length === 0) return [];
-	const limit = Math.max(1, Math.min(concurrency, items.length));
-	const results: TOut[] = new Array(items.length);
-	let nextIndex = 0;
-	const workers = new Array(limit).fill(null).map(async () => {
-		while (true) {
-			const current = nextIndex++;
-			if (current >= items.length) return;
-			results[current] = await fn(items[current], current);
-		}
-	});
-	await Promise.all(workers);
-	return results;
-}
+import { confirmProjectLocalAgents, mapWithConcurrencyLimit } from "./shared.ts";
+import { buildParallelSummary, buildSingleSummary } from "./summary.ts";
 
 export default function (pi: ExtensionAPI) {
 	pi.registerTool({
@@ -104,35 +84,24 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
-			if (
-				(agentScope === "project" || agentScope === "both") &&
-				confirmProjectAgents &&
-				ctx.hasUI &&
-				!ctx.isProjectTrusted()
-			) {
-				const requestedAgentNames = new Set<string>();
-				if (params.chain) for (const step of params.chain) requestedAgentNames.add(step.agent);
-				if (params.tasks) for (const t of params.tasks) requestedAgentNames.add(t.agent);
-				if (params.agent) requestedAgentNames.add(params.agent);
+			const requestedAgentNames = new Set<string>();
+			if (params.chain) for (const step of params.chain) requestedAgentNames.add(step.agent);
+			if (params.tasks) for (const t of params.tasks) requestedAgentNames.add(t.agent);
+			if (params.agent) requestedAgentNames.add(params.agent);
 
-				const projectAgentsRequested = Array.from(requestedAgentNames)
-					.map((name) => agents.find((a) => a.name === name))
-					.filter((a): a is AgentConfig => a?.source === "project");
-
-				if (projectAgentsRequested.length > 0) {
-					const names = projectAgentsRequested.map((a) => a.name).join(", ");
-					const dir = discovery.projectAgentsDir ?? "(unknown)";
-					const ok = await ctx.ui.confirm(
-						"Run project-local agents?",
-						`Agents: ${names}\nSource: ${dir}\n\nProject agents are repo-controlled. Only continue for trusted repositories.`,
-					);
-					if (!ok)
-						return {
-							content: [{ type: "text", text: "Canceled: project-local agents not approved." }],
-							details: makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single")([]),
-						};
-				}
-			}
+			const approved = await confirmProjectLocalAgents({
+				requestedAgentNames,
+				agents,
+				projectAgentsDir: discovery.projectAgentsDir,
+				agentScope,
+				confirmProjectAgents,
+				ctx,
+			});
+			if (!approved)
+				return {
+					content: [{ type: "text", text: "Canceled: project-local agents not approved." }],
+					details: makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single")([]),
+				};
 
 			if (params.chain && params.chain.length > 0) {
 				const results: SingleResult[] = [];
@@ -255,21 +224,8 @@ export default function (pi: ExtensionAPI) {
 					return result;
 				});
 
-				const successCount = results.filter((r) => !isFailedResult(r)).length;
-				const summaries = results.map((r) => {
-					const output = truncateParallelOutput(getResultOutput(r));
-					const status = isFailedResult(r)
-						? `failed${r.stopReason && r.stopReason !== "end" ? ` (${r.stopReason})` : ""}`
-						: "completed";
-					return `### [${r.agent}] ${status}\n\n${output}`;
-				});
 				return {
-					content: [
-						{
-							type: "text",
-							text: `Parallel: ${successCount}/${results.length} succeeded\n\n${summaries.join("\n\n---\n\n")}`,
-						},
-					],
+					content: [{ type: "text", text: buildParallelSummary(results) }],
 					details: makeDetails("parallel")(results),
 				};
 			}
@@ -288,17 +244,16 @@ export default function (pi: ExtensionAPI) {
 					makeDetails("single"),
 					reportWarning,
 				);
-				const isError = isFailedResult(result);
-				if (isError) {
-					const errorMsg = getResultOutput(result);
+				const summary = buildSingleSummary(result);
+				if (summary.isError) {
 					return {
-						content: [{ type: "text", text: `Agent ${result.stopReason || "failed"}: ${errorMsg}` }],
+						content: [{ type: "text", text: summary.text }],
 						details: makeDetails("single")([result]),
 						isError: true,
 					};
 				}
 				return {
-					content: [{ type: "text", text: getFinalOutput(result.messages) || "(no output)" }],
+					content: [{ type: "text", text: summary.text }],
 					details: makeDetails("single")([result]),
 				};
 			}
@@ -313,4 +268,6 @@ export default function (pi: ExtensionAPI) {
 		renderCall,
 		renderResult,
 	});
+
+	registerBackgroundTools(pi);
 }
