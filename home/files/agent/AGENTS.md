@@ -84,6 +84,13 @@ pi-workflow package; local prompts are `/build`, `/test`, `/review`, `/fix` and
 `/comment-review`. Prefer delegating anything larger than a typo over editing
 directly.
 
+**hc-launched agents.** Launch pi agents with the hc role templates, for
+example `hc run --bg --name <name> pi-worker "task"`, using `pi-builder` for
+production code and `pi-reviewer` for read-only review/research. They receive
+their role via `PI_AGENT_ROLE`. Never launch pi with `-ne` or
+`--no-extensions`, which strips every guard. Never add nested agents unless
+assigned.
+
 ### Workflow v2 and comments
 
 - **Workflow.** The orchestrator (main session) investigates read-only, writes
