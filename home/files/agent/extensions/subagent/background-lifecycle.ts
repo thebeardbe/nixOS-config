@@ -61,7 +61,7 @@ export interface BackgroundLifecycle {
 	recordOutcome(runId: string, outcome: BackgroundTerminalOutcome): BackgroundRun | undefined;
 	waitForRun(runId: string): BackgroundWaitHandle;
 	notifyWaiters(runId: string): void;
-	announce(run: BackgroundRun): void;
+	announce(run: BackgroundRun, sendFollowUp?: boolean): void;
 	shutdown(): void;
 }
 
@@ -138,7 +138,7 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions): 
 		return { promise, dispose };
 	};
 
-	const announce = (run: BackgroundRun): void => {
+	const announce = (run: BackgroundRun, sendFollowUp = true): void => {
 		if (!announcing || run.state === "running" || announced.has(run.id)) return;
 		announced.add(run.id);
 		const payload: SubagentCompletedEvent = {
@@ -149,6 +149,7 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions): 
 			results: run.results,
 		};
 		sink.emit(SUBAGENT_COMPLETED_EVENT, payload);
+		if (!sendFollowUp) return;
 		const header = formatBackgroundFollowUpHeader(run);
 		const body = summarizeRun(run);
 		sink.sendMessage(
@@ -180,9 +181,10 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions): 
 			if (!finished) return undefined;
 		}
 
+		const waiterAttached = (waiters.get(runId)?.size ?? 0) > 0;
 		controllers.delete(runId);
 		notifyWaiters(runId);
-		announce(finished);
+		announce(finished, !waiterAttached);
 		return finished;
 	};
 

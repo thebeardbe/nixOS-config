@@ -28,9 +28,11 @@ into the Nix store, and the next rebuild overwrites any local change.
 ## Agents
 
 Subagents live in `agents/`. Start them in the background with
-`subagent_start` (the default) and read the result from the completion (the
-follow-up message or `subagent_wait` with the run id). The blocking `subagent`
-tool stays for chain dispatch or an explicitly blocking call:
+`subagent_start` (the default) and read the result from the follow-up message
+that arrives on completion; after `subagent_start`, end the turn and do not
+call `subagent_wait` or poll `subagent_status`. Use `subagent_wait` only when
+deliberately blocking the same turn. The blocking `subagent` tool stays for
+chain dispatch or an explicitly blocking call:
 
 - `builder` - production code, build, typecheck, lint.
 - `test-writer` - tests only, separate from the builder.

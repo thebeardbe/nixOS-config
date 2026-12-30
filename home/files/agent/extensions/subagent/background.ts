@@ -1,11 +1,7 @@
 /**
- * Background (non-blocking) subagent tools.
- *
- * subagent_start returns immediately after spawning a run with its own abort
- * controller; subagent_status, subagent_wait and subagent_cancel inspect,
- * await and stop those runs. When a live run finishes, the extension records
- * the outcome, emits `subagent:completed` and sends a follow-up message so an
- * idle orchestrator starts a turn and a busy one reads it afterwards.
+ * Background (non-blocking) subagent tools: start, status, wait, cancel.
+ * A finished run emits `subagent:completed` and sends a follow-up message
+ * unless a `subagent_wait` waiter receives the result directly.
  */
 
 import * as path from "node:path";
@@ -21,15 +17,18 @@ import {
 	summarizeRun,
 	type BackgroundRunDetails,
 } from "./background-helpers.ts";
+import { registerSubagentsCommand } from "./background-command.ts";
 import {
 	createBackgroundLifecycle,
 	type BackgroundLifecycleSink,
+	type BackgroundTerminalOutcome,
 } from "./background-lifecycle.ts";
 import {
 	BackgroundRunRegistry,
 	type BackgroundRun,
 	type BackgroundRunMode,
 } from "./background-registry.ts";
+import { createBackgroundStatus } from "./background-status.ts";
 import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionToolContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { MAX_CONCURRENCY, MAX_PARALLEL_TASKS } from "./limits.ts";
 import {
@@ -45,11 +44,20 @@ import { confirmProjectLocalAgents, mapWithConcurrencyLimit } from "./shared.ts"
 
 export function registerBackgroundTools(pi: ExtensionAPI): void {
 	const registry = new BackgroundRunRegistry();
+	const status = createBackgroundStatus(registry);
 	const sink: BackgroundLifecycleSink = {
 		emit: (eventName, payload) => pi.events.emit(eventName, payload),
 		sendMessage: (message, options) => pi.sendMessage(message, options),
 	};
 	const lifecycle = createBackgroundLifecycle({ sink, clock: () => Date.now(), registry });
+	const recordOutcome = (
+		runId: string,
+		outcome: BackgroundTerminalOutcome,
+	): BackgroundRun | undefined => {
+		const finished = lifecycle.recordOutcome(runId, outcome);
+		if (finished) status.onFinished();
+		return finished;
+	};
 	let acceptingWarnings = true;
 
 	const launch = (
@@ -104,16 +112,16 @@ export function registerBackgroundTools(pi: ExtensionAPI): void {
 							);
 				// Results that arrived beat an abort: cancel must never drop a finished run's output.
 				if (results.length === 0 && controller.signal.aborted) {
-					lifecycle.recordOutcome(runId, { state: "cancelled" });
+					recordOutcome(runId, { state: "cancelled" });
 					return;
 				}
-				lifecycle.recordOutcome(runId, {
+				recordOutcome(runId, {
 					state: results.some((result) => isFailedResult(result)) ? "failed" : "completed",
 					results,
 				});
 			} catch (error) {
 				if (controller.signal.aborted) {
-					lifecycle.recordOutcome(runId, { state: "cancelled" });
+					recordOutcome(runId, { state: "cancelled" });
 					return;
 				}
 				const message = error instanceof Error ? error.message : String(error);
@@ -122,7 +130,7 @@ export function registerBackgroundTools(pi: ExtensionAPI): void {
 					mode === "single"
 						? [makeFailedResult(params.agent ?? "", params.task ?? "", message)]
 						: (params.tasks ?? []).map((item) => makeFailedResult(item.agent, item.task, message));
-				lifecycle.recordOutcome(runId, { state: "failed", results: fallback });
+				recordOutcome(runId, { state: "failed", results: fallback });
 			}
 		})();
 	};
@@ -130,6 +138,14 @@ export function registerBackgroundTools(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", () => {
 		acceptingWarnings = false;
 		lifecycle.shutdown();
+		status.shutdown();
+	});
+	pi.on("agent_start", () => {
+		status.setPiAgentActive(true);
+	});
+	pi.on("agent_settled", () => {
+		status.setPiAgentActive(false);
+		status.scheduleUpdate();
 	});
 
 	pi.registerTool({
@@ -138,13 +154,16 @@ export function registerBackgroundTools(pi: ExtensionAPI): void {
 		description: [
 			"Start specialized subagents in the background and return immediately with a run id.",
 			"Modes: single (agent + task) or parallel (tasks array). No chain mode.",
-			"Use subagent_status, subagent_wait and subagent_cancel to inspect, await or stop the run.",
+			"When a run finishes its result is delivered automatically as a follow-up message headed with the run id, agent and outcome.",
+			"After subagent_start, end your turn: do NOT call subagent_wait and do NOT poll subagent_status; the completion message wakes you.",
+			"Use subagent_cancel to stop a running run.",
 			`Default agent scope is "user" (from ${path.join(getAgentDir(), "agents")}).`,
 			`To enable project-local agents in ${CONFIG_DIR_NAME}/agents, set agentScope: "both" (or "project").`,
 		].join(" "),
 		parameters: SubagentStartParams,
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			status.captureContext(ctx);
 			const agentScope: AgentScope = params.agentScope ?? "user";
 			const dispatchDefaults: DispatchDefaults = {
 				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
@@ -228,6 +247,7 @@ export function registerBackgroundTools(pi: ExtensionAPI): void {
 				started.controller,
 				reportWarning,
 			);
+			status.onStarted();
 			return toolResult(`Started ${started.run.id} (${mode}).`, makeDetails([], started.run.id));
 		},
 	});
@@ -236,10 +256,11 @@ export function registerBackgroundTools(pi: ExtensionAPI): void {
 		name: "subagent_status",
 		label: "Background Subagent Status",
 		description:
-			"Show background subagent runs. Omit runId for one line per run (running first, then finished newest first); pass runId for one run.",
+			"Show background subagent runs with a single on-demand check, not polling. Omit runId for one line per run (running first, then finished newest first); pass runId for one run.",
 		parameters: SubagentStatusParams,
 
-		async execute(_toolCallId, params) {
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			status.captureContext(ctx);
 			const now = Date.now();
 			if (params.runId !== undefined) {
 				const run = registry.get(params.runId);
@@ -260,10 +281,11 @@ export function registerBackgroundTools(pi: ExtensionAPI): void {
 		name: "subagent_wait",
 		label: "Wait for Background Subagent",
 		description:
-			"Wait for a background subagent run (or every active run when runId is omitted). Returns the same summary text as the foreground subagent tool.",
+			"Deliberately block this turn until a background subagent run finishes (or every active run when runId is omitted; for example scripted sequencing). Returns the same summary text as the foreground subagent tool. After a normal subagent_start this duplicates the automatic follow-up delivery.",
 		parameters: SubagentWaitParams,
 
-		async execute(_toolCallId, params) {
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			status.captureContext(ctx);
 			if (params.runId !== undefined) {
 				if (!registry.get(params.runId)) {
 					return toolResult(
@@ -322,6 +344,7 @@ export function registerBackgroundTools(pi: ExtensionAPI): void {
 		parameters: SubagentCancelParams,
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			status.captureContext(ctx);
 			const run = registry.get(params.runId);
 			if (!run) {
 				return toolResult(
@@ -337,9 +360,11 @@ export function registerBackgroundTools(pi: ExtensionAPI): void {
 			const aborted = lifecycle.requestCancel(run.id);
 			if (!aborted) {
 				ctx.ui.notify(`Background run ${run.id} had no abort controller; marking it cancelled.`, "warning");
-				lifecycle.recordOutcome(run.id, { state: "cancelled" });
+				recordOutcome(run.id, { state: "cancelled" });
 			}
 			return toolResult(`Cancelled ${run.id}`, runDetails(run));
 		},
 	});
+
+	registerSubagentsCommand(pi, registry);
 }

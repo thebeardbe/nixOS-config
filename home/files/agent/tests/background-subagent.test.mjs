@@ -43,6 +43,9 @@ const {
   detailsForIds,
   backgroundToolResult,
   knownIdsText,
+  formatRunIdentifier,
+  formatActiveRunsMessage,
+  formatSubagentsFooterStatus,
 } = await load(path.join("extensions", "subagent", "background-helpers.ts"));
 
 const { MAX_PARALLEL_TASKS, MAX_CONCURRENCY, MAX_ACTIVE_BACKGROUND_RUNS } = await load(
@@ -813,6 +816,71 @@ describe("background helpers", () => {
     const a = startedRun(registry, { startedAt: 1 });
     const b = startedRun(registry, { startedAt: 2 });
     assert.equal(knownIdsText(registry), `${b.id}, ${a.id}`);
+  });
+});
+
+describe("active-run and footer status formatters", () => {
+  it("formatRunIdentifier joins agents with '+' and falls back to unknown", () => {
+    const registry = new BackgroundRunRegistry();
+    const single = startedRun(registry, { agents: ["scout"] });
+    const parallel = startedRun(registry, { mode: "parallel", agents: ["alpha", "beta"] });
+    const unnamed = startedRun(registry, { agents: [] });
+    assert.equal(formatRunIdentifier(single), "bg-1 scout");
+    assert.equal(formatRunIdentifier(parallel), "bg-2 alpha+beta");
+    assert.equal(formatRunIdentifier(unnamed), "bg-3 unknown");
+  });
+
+  it("formatActiveRunsMessage pluralizes the label and keeps the given order", () => {
+    const registry = new BackgroundRunRegistry();
+    const first = startedRun(registry, { startedAt: 1, agents: ["builder"] });
+    const second = startedRun(registry, {
+      startedAt: 2,
+      mode: "parallel",
+      agents: ["alpha", "beta"],
+    });
+    const active = registry.activeRuns();
+    assert.deepEqual(active.map((run) => run.id), [second.id, first.id]);
+    assert.equal(formatActiveRunsMessage([first]), "1 background subagent: bg-1 builder");
+    assert.equal(
+      formatActiveRunsMessage(active),
+      "2 background subagents: bg-2 alpha+beta, bg-1 builder",
+    );
+    assert.equal(formatActiveRunsMessage([second]), "1 background subagent: bg-2 alpha+beta");
+  });
+
+  it("formatSubagentsFooterStatus returns undefined for an empty registry", () => {
+    assert.equal(formatSubagentsFooterStatus(new BackgroundRunRegistry()), undefined);
+  });
+
+  it("formatSubagentsFooterStatus lists active runs when none finished", () => {
+    const registry = new BackgroundRunRegistry();
+    const alpha = startedRun(registry, { startedAt: 1, agents: ["builder"] });
+    assert.equal(
+      formatSubagentsFooterStatus(registry),
+      `subagents: 1 running (${alpha.id} builder)`,
+    );
+    const beta = startedRun(registry, {
+      startedAt: 2,
+      mode: "parallel",
+      agents: ["alpha", "beta"],
+    });
+    assert.equal(
+      formatSubagentsFooterStatus(registry),
+      `subagents: 2 running (${beta.id} alpha+beta, ${alpha.id} builder)`,
+    );
+  });
+
+  it("formatSubagentsFooterStatus counts finished runs and combines with active ones", () => {
+    const registry = new BackgroundRunRegistry();
+    const first = startedRun(registry, { startedAt: 1, agents: ["builder"] });
+    registry.complete(first.id, [makeResult()], 2_000);
+    assert.equal(formatSubagentsFooterStatus(registry), "subagents: 1 done");
+
+    const second = startedRun(registry, { startedAt: 3, agents: ["reviewer"] });
+    assert.equal(formatSubagentsFooterStatus(registry), "subagents: 1 done, 1 running");
+
+    registry.complete(second.id, [makeResult()], 4_000);
+    assert.equal(formatSubagentsFooterStatus(registry), "subagents: 2 done");
   });
 });
 

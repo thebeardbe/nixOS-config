@@ -645,6 +645,108 @@ describe("waitForRun", () => {
   });
 });
 
+describe("follow-up delivery with waiters", () => {
+  it("emits the completed event but sends no follow-up when a waiter is attached", async () => {
+    const { lifecycle, sink, registry } = setup();
+    const started = startRun(lifecycle);
+    const wait = lifecycle.waitForRun(started.run.id);
+    let resolved = false;
+    wait.promise.then(() => {
+      resolved = true;
+    });
+    const results = [makeResult({ messages: [assistantMessage("waited output")] })];
+
+    const finished = lifecycle.recordOutcome(started.run.id, { state: "completed", results });
+    assert.equal(finished.state, "completed");
+    assert.equal(registry.get("bg-1").state, "completed");
+
+    await wait.promise;
+    await flush();
+    assert.equal(resolved, true, "the attached waiter must resolve");
+    assert.equal(emitCalls(sink).length, 1, "the event is still emitted");
+    assert.equal(emitCalls(sink)[0].eventName, "subagent:completed");
+    assert.deepEqual(emitCalls(sink)[0].payload.results, results);
+    assert.equal(messageCalls(sink).length, 0, "no duplicate follow-up is sent");
+  });
+
+  it("suppresses the follow-up for a cancelled run when a waiter is attached", async () => {
+    const { lifecycle, sink } = setup();
+    const started = startRun(lifecycle);
+    const wait = lifecycle.waitForRun(started.run.id);
+
+    lifecycle.recordOutcome(started.run.id, { state: "cancelled" });
+    await wait.promise;
+    assert.equal(emitCalls(sink).length, 1);
+    assert.equal(messageCalls(sink).length, 0);
+  });
+
+  it("sends the follow-up when there is no waiter", async () => {
+    const { lifecycle, sink } = setup();
+    const started = startRun(lifecycle);
+    const results = [makeResult({ messages: [assistantMessage("unattended")] })];
+    lifecycle.recordOutcome(started.run.id, { state: "completed", results });
+    assert.equal(emitCalls(sink).length, 1);
+    assert.equal(messageCalls(sink).length, 1);
+    assert.equal(
+      messageCalls(sink)[0].message.content,
+      "Background subagent bg-1 (scout) completed:\n\nunattended",
+    );
+    assert.deepEqual(messageCalls(sink)[0].options, FOLLOW_UP_OPTIONS);
+  });
+
+  it("sends the follow-up when the waiter was disposed before completion", async () => {
+    const { lifecycle, sink } = setup();
+    const started = startRun(lifecycle);
+    const wait = lifecycle.waitForRun(started.run.id);
+    let resolved = false;
+    wait.promise.then(() => {
+      resolved = true;
+    });
+    wait.dispose();
+
+    const results = [makeResult({ messages: [assistantMessage("after timeout")] })];
+    lifecycle.recordOutcome(started.run.id, { state: "completed", results });
+    await flush();
+
+    assert.equal(resolved, false, "a disposed waiter stays unresolved");
+    assert.equal(emitCalls(sink).length, 1);
+    assert.equal(messageCalls(sink).length, 1);
+    assert.equal(
+      messageCalls(sink)[0].message.content,
+      "Background subagent bg-1 (scout) completed:\n\nafter timeout",
+    );
+  });
+
+  it("suppresses delivery only for the run with a waiter when two runs complete", async () => {
+    const { lifecycle, sink } = setup();
+    const first = startRun(lifecycle);
+    const second = startRun(lifecycle, { agents: ["beta"] });
+    const wait = lifecycle.waitForRun(first.run.id);
+
+    lifecycle.recordOutcome(first.run.id, {
+      state: "completed",
+      results: [makeResult({ messages: [assistantMessage("first")] })],
+    });
+    lifecycle.recordOutcome(second.run.id, {
+      state: "completed",
+      results: [makeResult({ agent: "beta", messages: [assistantMessage("second")] })],
+    });
+    await wait.promise;
+    await flush();
+
+    assert.equal(emitCalls(sink).length, 2);
+    assert.deepEqual(
+      emitCalls(sink).map((call) => call.payload.runId),
+      ["bg-1", "bg-2"],
+    );
+    assert.equal(messageCalls(sink).length, 1);
+    assert.equal(
+      messageCalls(sink)[0].message.content,
+      "Background subagent bg-2 (beta) completed:\n\nsecond",
+    );
+  });
+});
+
 describe("notifyWaiters", () => {
   it("resolves and clears every waiter without finishing the run", async () => {
     const { lifecycle, registry, sink } = setup();
@@ -713,6 +815,49 @@ describe("announce", () => {
     lifecycle.announce(registry.get("bg-1"));
     assert.equal(emitCalls(sink).length, 1);
     assert.equal(messageCalls(sink).length, 1);
+  });
+
+  it("announce(run) with the default still sends the follow-up", () => {
+    const { lifecycle, sink, registry } = setup();
+    const started = startRun(lifecycle);
+    const results = [makeResult({ messages: [assistantMessage("default send")] })];
+    registry.complete(started.run.id, results, 2_000);
+    lifecycle.announce(registry.get("bg-1"));
+
+    assert.equal(sink.calls.length, 2);
+    assert.equal(sink.calls[0].type, "emit");
+    assert.equal(sink.calls[1].type, "message");
+    assert.equal(
+      sink.calls[1].message.content,
+      "Background subagent bg-1 (scout) completed:\n\ndefault send",
+    );
+    assert.deepEqual(sink.calls[1].options, FOLLOW_UP_OPTIONS);
+  });
+
+  it("announce(run, false) emits the event and skips only sendMessage", () => {
+    const { lifecycle, sink, registry } = setup();
+    const started = startRun(lifecycle);
+    const results = [makeResult({ messages: [assistantMessage("silent")] })];
+    registry.complete(started.run.id, results, 2_000);
+
+    lifecycle.announce(registry.get("bg-1"), false);
+    assert.equal(sink.calls.length, 1);
+    assert.deepEqual(sink.calls[0], {
+      type: "emit",
+      eventName: "subagent:completed",
+      payload: {
+        runId: "bg-1",
+        mode: "single",
+        agentScope: "user",
+        projectAgentsDir: null,
+        results,
+      },
+    });
+    assert.equal(messageCalls(sink).length, 0);
+
+    lifecycle.announce(registry.get("bg-1"));
+    assert.equal(emitCalls(sink).length, 1);
+    assert.equal(messageCalls(sink).length, 0, "a later default announce must not bypass once-only delivery");
   });
 
   it("is suppressed after shutdown", () => {

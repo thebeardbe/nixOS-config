@@ -1,0 +1,362 @@
+// Wiring tests for extensions/subagent/background.ts.
+//
+// background.ts pulls in the pi runtime and spawns child processes, so this
+// test installs module hooks that replace the pi packages, typebox and the
+// child runner with hermetic stubs. It then drives the registered tools,
+// /subagents command, event handlers and footer status through a fake pi API.
+
+import { after, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+
+import { resolveAgentRoot } from "./agent-root.mjs";
+
+const AGENT_ROOT = resolveAgentRoot(path.join("extensions", "subagent", "background.ts"));
+const BACKGROUND_MODULE = path.join(AGENT_ROOT, "extensions", "subagent", "background.ts");
+
+const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-wiring-"));
+const agentDir = path.join(tempRoot, "agent");
+const projectDir = path.join(tempRoot, "project");
+fs.mkdirSync(path.join(agentDir, "agents"), { recursive: true });
+fs.mkdirSync(projectDir, { recursive: true });
+fs.writeFileSync(
+  path.join(agentDir, "agents", "scout.md"),
+  "---\nname: scout\ndescription: Test scout agent\n---\nYou are scout.\n",
+);
+
+const ORIGINAL_PROGRAM_STATUS = process.env.PI_PROGRAM_STATUS;
+process.env.PI_PROGRAM_STATUS = "0";
+
+globalThis.__piSubagentWiring = {
+  agentDir,
+  runHandler: async () => {
+    throw new Error("test did not install a run handler");
+  },
+};
+
+const STUB_PI = String.raw`
+export const CONFIG_DIR_NAME = ".pi";
+export function getAgentDir() { return globalThis.__piSubagentWiring.agentDir; }
+export function parseFrontmatter(content) {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(content);
+  if (!match) return { frontmatter: {}, body: content };
+  const frontmatter = {};
+  for (const line of match[1].split(/\r?\n/)) {
+    const index = line.indexOf(":");
+    if (index > 0) frontmatter[line.slice(0, index).trim()] = line.slice(index + 1).trim();
+  }
+  return { frontmatter, body: match[2] };
+}
+export async function withFileMutationQueue(_key, fn) { return await fn(); }
+`;
+
+const STUB_TYPEBOX = `
+export const Type = {
+  Object: (properties, options) => ({ type: "object", properties, ...options }),
+  String: (options) => ({ type: "string", ...options }),
+  Optional: (schema) => schema,
+  Array: (items, options) => ({ type: "array", items, ...options }),
+  Boolean: (options) => ({ type: "boolean", ...options }),
+  Number: (options) => ({ type: "number", ...options }),
+};
+`;
+
+const STUB_PI_AI = `
+export function StringEnum(values, options) {
+  return { type: "string", enum: values, ...options };
+}
+`;
+
+const STUB_RUN = `
+export async function runSingleAgent(...args) {
+  return await globalThis.__piSubagentWiring.runHandler(...args);
+}
+`;
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "@earendil-works/pi-coding-agent") {
+      return { url: "stub:pi-coding-agent", shortCircuit: true };
+    }
+    if (specifier === "typebox") {
+      return { url: "stub:typebox", shortCircuit: true };
+    }
+    if (specifier === "@earendil-works/pi-ai") {
+      return { url: "stub:pi-ai", shortCircuit: true };
+    }
+    if (
+      specifier === "./run.ts" &&
+      typeof context.parentURL === "string" &&
+      context.parentURL.endsWith("/background.ts")
+    ) {
+      return { url: "stub:subagent-run", shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url === "stub:pi-coding-agent") {
+      return { format: "module", source: STUB_PI, shortCircuit: true };
+    }
+    if (url === "stub:typebox") {
+      return { format: "module", source: STUB_TYPEBOX, shortCircuit: true };
+    }
+    if (url === "stub:pi-ai") {
+      return { format: "module", source: STUB_PI_AI, shortCircuit: true };
+    }
+    if (url === "stub:subagent-run") {
+      return { format: "module", source: STUB_RUN, shortCircuit: true };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+after(() => {
+  fs.rmSync(tempRoot, { recursive: true, force: true });
+  if (ORIGINAL_PROGRAM_STATUS === undefined) {
+    delete process.env.PI_PROGRAM_STATUS;
+  } else {
+    process.env.PI_PROGRAM_STATUS = ORIGINAL_PROGRAM_STATUS;
+  }
+});
+
+const { registerBackgroundTools } = await import(pathToFileURL(BACKGROUND_MODULE).href);
+
+const ZERO_USAGE = {
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  cost: 0,
+  contextTokens: 0,
+  turns: 0,
+};
+
+function makeChildResult(agent, task, text) {
+  return {
+    agent,
+    agentSource: "user",
+    task,
+    exitCode: 0,
+    messages: [{ role: "assistant", content: [{ type: "text", text }] }],
+    stderr: "",
+    usage: { ...ZERO_USAGE },
+  };
+}
+
+function makeFakePi() {
+  const tools = new Map();
+  const commands = new Map();
+  const eventHandlers = new Map();
+  const emitted = [];
+  const messages = [];
+  return {
+    tools,
+    commands,
+    eventHandlers,
+    emitted,
+    messages,
+    registerTool(definition) {
+      tools.set(definition.name, definition);
+    },
+    registerCommand(name, definition) {
+      commands.set(name, definition);
+    },
+    on(eventName, handler) {
+      const list = eventHandlers.get(eventName) ?? [];
+      list.push(handler);
+      eventHandlers.set(eventName, list);
+    },
+    events: {
+      emit(eventName, payload) {
+        emitted.push({ eventName, payload });
+      },
+    },
+    sendMessage(message, options) {
+      messages.push({ message, options });
+    },
+  };
+}
+
+function makeCtx() {
+  const statusCalls = [];
+  const notifications = [];
+  const ctx = {
+    cwd: projectDir,
+    model: { provider: "test", id: "model" },
+    thinkingLevel: undefined,
+    hasUI: false,
+    isProjectTrusted: () => true,
+    ui: {
+      setStatus(key, value) {
+        statusCalls.push({ key, value });
+      },
+      notify(text, level) {
+        notifications.push({ text, level });
+      },
+      confirm: async () => true,
+    },
+  };
+  return { ctx, statusCalls, notifications };
+}
+
+function deferredRun(text) {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  globalThis.__piSubagentWiring.runHandler = async (...args) => {
+    const agentName = args[3];
+    const task = args[4];
+    await gate;
+    return makeChildResult(agentName, task, text);
+  };
+  return () => release();
+}
+
+function shutdownHandlers(pi) {
+  for (const handler of pi.eventHandlers.get("session_shutdown") ?? []) handler();
+}
+
+describe("background extension wiring", () => {
+  it("registers the four background tools, the /subagents command and lifecycle events", () => {
+    const pi = makeFakePi();
+    registerBackgroundTools(pi);
+
+    assert.deepEqual([...pi.tools.keys()].sort(), [
+      "subagent_cancel",
+      "subagent_start",
+      "subagent_status",
+      "subagent_wait",
+    ]);
+    const command = pi.commands.get("subagents");
+    assert.ok(command, "expected /subagents to be registered");
+    assert.equal(typeof command.handler, "function");
+    assert.equal(typeof command.description, "string");
+    assert.match(command.description, /background subagent/i);
+    for (const eventName of ["session_shutdown", "agent_start", "agent_settled"]) {
+      assert.ok(
+        (pi.eventHandlers.get(eventName)?.length ?? 0) >= 1,
+        `expected a handler for ${eventName}`,
+      );
+    }
+    shutdownHandlers(pi);
+  });
+
+  it("subagent_start describes automatic follow-up delivery and forbids wait/poll", () => {
+    const pi = makeFakePi();
+    registerBackgroundTools(pi);
+    const description = pi.tools.get("subagent_start").description;
+
+    assert.match(description, /result is delivered automatically as a follow-up message/i);
+    assert.match(description, /end your turn/i);
+    assert.match(description, /do not call subagent_wait/i);
+    assert.match(description, /do not poll subagent_status/i);
+    assert.equal(description.includes("\u2014"), false, "user-facing description must not use em-dashes");
+    shutdownHandlers(pi);
+  });
+
+  it("subagent_wait describes deliberate blocking only and duplicate delivery", () => {
+    const pi = makeFakePi();
+    registerBackgroundTools(pi);
+    const description = pi.tools.get("subagent_wait").description;
+
+    assert.match(description, /deliberately block/i);
+    assert.match(description, /after a normal subagent_start/i);
+    assert.match(description, /duplicates/i);
+    assert.equal(description.includes("\u2014"), false);
+    shutdownHandlers(pi);
+  });
+
+  it("subagent_status describes an on-demand check rather than polling", () => {
+    const pi = makeFakePi();
+    registerBackgroundTools(pi);
+    const description = pi.tools.get("subagent_status").description;
+
+    assert.match(description, /on-demand check/i);
+    assert.match(description, /not polling/i);
+    assert.equal(description.includes("\u2014"), false);
+    shutdownHandlers(pi);
+  });
+
+  it("invoking /subagents with no runs reports the empty list", async () => {
+    const pi = makeFakePi();
+    registerBackgroundTools(pi);
+    const { ctx, notifications } = makeCtx();
+
+    await pi.commands.get("subagents").handler("", ctx);
+    assert.deepEqual(notifications, [
+      { text: "No background runs.\nSummary: 0 running, 0 finished.", level: "info" },
+    ]);
+    shutdownHandlers(pi);
+  });
+
+  it("sets footer status on start and finish and delivers the follow-up automatically", async () => {
+    const pi = makeFakePi();
+    registerBackgroundTools(pi);
+    const release = deferredRun("looked around");
+    const { ctx, statusCalls } = makeCtx();
+
+    const result = await pi.tools
+      .get("subagent_start")
+      .execute("call-1", { agent: "scout", task: "look" }, undefined, undefined, ctx);
+    assert.equal(result.content[0].text, "Started bg-1 (single).");
+    assert.equal(result.details.runId, "bg-1");
+    assert.deepEqual(statusCalls.at(-1), {
+      key: "subagents",
+      value: "subagents: 1 running (bg-1 scout)",
+    });
+
+    release();
+    await delay(0);
+    assert.deepEqual(statusCalls.at(-1), { key: "subagents", value: "subagents: 1 done" });
+    assert.equal(pi.emitted.filter((entry) => entry.eventName === "subagent:completed").length, 1);
+    assert.equal(pi.messages.length, 1);
+    assert.equal(pi.messages[0].message.customType, "subagent.background");
+    assert.equal(
+      pi.messages[0].message.content,
+      "Background subagent bg-1 (scout) completed:\n\nlooked around",
+    );
+
+    shutdownHandlers(pi);
+  });
+
+  it("/subagents lists a completed run and shows its summary or an unknown-id warning", async () => {
+    const pi = makeFakePi();
+    registerBackgroundTools(pi);
+    const release = deferredRun("run output");
+    const { ctx } = makeCtx();
+    await pi.tools
+      .get("subagent_start")
+      .execute("call-1", { agent: "scout", task: "look" }, undefined, undefined, ctx);
+    release();
+    await delay(0);
+
+    const command = pi.commands.get("subagents");
+    const list = makeCtx();
+    await command.handler("", list.ctx);
+    assert.equal(list.notifications.length, 1);
+    assert.equal(list.notifications[0].level, "info");
+    assert.match(
+      list.notifications[0].text,
+      /bg-1 \| single \| completed \| agent: scout \| elapsed: \d+s \| failed: 0/,
+    );
+    assert.match(list.notifications[0].text, /Summary: 0 running, 1 finished\./);
+
+    const one = makeCtx();
+    await command.handler("bg-1", one.ctx);
+    assert.deepEqual(one.notifications, [{ text: "run output", level: "info" }]);
+
+    const unknown = makeCtx();
+    await command.handler("bg-999", unknown.ctx);
+    assert.deepEqual(unknown.notifications, [
+      { text: "Unknown run id: bg-999. Known ids: bg-1", level: "warning" },
+    ]);
+
+    shutdownHandlers(pi);
+  });
+});

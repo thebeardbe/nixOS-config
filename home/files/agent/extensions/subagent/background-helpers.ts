@@ -110,6 +110,25 @@ export function detailsForIds(registry: BackgroundRunRegistry, ids: string[]): B
 	};
 }
 
+export function formatRunIdentifier(run: BackgroundRun): string {
+	const agents = run.agents.length > 0 ? run.agents.join("+") : "unknown";
+	return `${run.id} ${agents}`;
+}
+
+export function formatActiveRunsMessage(runs: readonly BackgroundRun[]): string {
+	const label = runs.length === 1 ? "background subagent" : "background subagents";
+	return `${runs.length} ${label}: ${runs.map(formatRunIdentifier).join(", ")}`;
+}
+
+export function formatSubagentsFooterStatus(registry: BackgroundRunRegistry): string | undefined {
+	const active = registry.activeRuns();
+	const finishedCount = registry.finishedRuns().length;
+	if (active.length === 0 && finishedCount === 0) return undefined;
+	if (active.length === 0) return `subagents: ${finishedCount} done`;
+	if (finishedCount > 0) return `subagents: ${finishedCount} done, ${active.length} running`;
+	return `subagents: ${active.length} running (${active.map(formatRunIdentifier).join(", ")})`;
+}
+
 export function backgroundToolResult(
 	text: string,
 	details: BackgroundRunDetails,
