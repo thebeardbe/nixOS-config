@@ -5,7 +5,7 @@
 // child runner with hermetic stubs. It then drives the registered tools,
 // /subagents command, event handlers and footer status through a fake pi API.
 
-import { after, describe, it } from "node:test";
+import { after, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -34,6 +34,8 @@ process.env.PI_PROGRAM_STATUS = "0";
 
 globalThis.__piSubagentWiring = {
   agentDir,
+  herdrAddress: undefined,
+  herdrWarn: undefined,
   runHandler: async () => {
     throw new Error("test did not install a run handler");
   },
@@ -78,6 +80,29 @@ export async function runSingleAgent(...args) {
 }
 `;
 
+const STUB_HERDR = `
+export function createHerdrMirror() {
+  return {
+    launch(request) {
+      const address = globalThis.__piSubagentWiring.herdrAddress;
+      if (address) request.onAddress(address);
+      const warning = globalThis.__piSubagentWiring.herdrWarn;
+      if (warning) request.warn(warning);
+    },
+    resetSession() {},
+  };
+}
+`;
+
+const STUB_PROGRESS_LOG = `
+export const PROGRESS_LOG_DIR = "/tmp/pi-subagents";
+export function progressLogPath(runId) { return "/tmp/pi-subagents/" + runId + ".jsonl"; }
+export function createProgressLog() {
+  return { path: "/tmp/pi-subagents/stub.jsonl", appendEvent() {}, finish() {} };
+}
+export function cleanupOldProgressLogs() {}
+`;
+
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === "@earendil-works/pi-coding-agent") {
@@ -92,9 +117,24 @@ registerHooks({
     if (
       specifier === "./run.ts" &&
       typeof context.parentURL === "string" &&
-      context.parentURL.endsWith("/background.ts")
+      (context.parentURL.endsWith("/background.ts") ||
+        context.parentURL.endsWith("/background-launch.ts"))
     ) {
       return { url: "stub:subagent-run", shortCircuit: true };
+    }
+    if (
+      specifier === "./background-herdr.ts" &&
+      typeof context.parentURL === "string" &&
+      context.parentURL.endsWith("/background.ts")
+    ) {
+      return { url: "stub:background-herdr", shortCircuit: true };
+    }
+    if (
+      specifier === "./background-progress-log.ts" &&
+      typeof context.parentURL === "string" &&
+      context.parentURL.endsWith("/background-progress-runtime.ts")
+    ) {
+      return { url: "stub:progress-log", shortCircuit: true };
     }
     return nextResolve(specifier, context);
   },
@@ -111,6 +151,12 @@ registerHooks({
     if (url === "stub:subagent-run") {
       return { format: "module", source: STUB_RUN, shortCircuit: true };
     }
+    if (url === "stub:background-herdr") {
+      return { format: "module", source: STUB_HERDR, shortCircuit: true };
+    }
+    if (url === "stub:progress-log") {
+      return { format: "module", source: STUB_PROGRESS_LOG, shortCircuit: true };
+    }
     return nextLoad(url, context);
   },
 });
@@ -125,6 +171,11 @@ after(() => {
 });
 
 const { registerBackgroundTools } = await import(pathToFileURL(BACKGROUND_MODULE).href);
+
+beforeEach(() => {
+  globalThis.__piSubagentWiring.herdrAddress = undefined;
+  globalThis.__piSubagentWiring.herdrWarn = undefined;
+});
 
 const ZERO_USAGE = {
   input: 0,
@@ -212,6 +263,22 @@ function deferredRun(text) {
   globalThis.__piSubagentWiring.runHandler = async (...args) => {
     const agentName = args[3];
     const task = args[4];
+    await gate;
+    return makeChildResult(agentName, task, text);
+  };
+  return () => release();
+}
+
+function progressDeferredRun(events, text) {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  globalThis.__piSubagentWiring.runHandler = async (...args) => {
+    const agentName = args[3];
+    const task = args[4];
+    const onProgress = args[11];
+    for (const event of events) onProgress?.(event);
     await gate;
     return makeChildResult(agentName, task, text);
   };
@@ -308,7 +375,7 @@ describe("background extension wiring", () => {
     assert.equal(result.details.runId, "bg-1");
     assert.deepEqual(statusCalls.at(-1), {
       key: "subagents",
-      value: "subagents: 1 running (bg-1 scout)",
+      value: "subagents: 1 running: scout (writing response)",
     });
 
     release();
@@ -357,6 +424,114 @@ describe("background extension wiring", () => {
       { text: "Unknown run id: bg-999. Known ids: bg-1", level: "warning" },
     ]);
 
+    shutdownHandlers(pi);
+  });
+
+  it("forwards child progress events into footer and /subagents activity output", async () => {
+    const pi = makeFakePi();
+    registerBackgroundTools(pi);
+    const release = progressDeferredRun(
+      [{ type: "tool_start", tool: "bash", summary: "bash: sleep 1" }],
+      "done",
+    );
+    const { ctx, statusCalls } = makeCtx();
+
+    const result = await pi.tools
+      .get("subagent_start")
+      .execute("call-1", { agent: "scout", task: "look" }, undefined, undefined, ctx);
+    assert.equal(result.details.runId, "bg-1");
+    assert.deepEqual(statusCalls.at(-1), {
+      key: "subagents",
+      value: "subagents: 1 running: scout (bash: sleep 1)",
+    });
+
+    const list = makeCtx();
+    await pi.commands.get("subagents").handler("", list.ctx);
+    assert.match(
+      list.notifications[0].text,
+      /bg-1 \| single \| running \| agent: scout \| elapsed: \d+s \| bash: sleep 1/,
+    );
+
+    const one = makeCtx();
+    await pi.commands.get("subagents").handler("bg-1", one.ctx);
+    assert.deepEqual(one.notifications, [
+      {
+        text: "Run bg-1 still running (single). Activity: bash: sleep 1",
+        level: "info",
+      },
+    ]);
+
+    release();
+    await delay(0);
+    assert.deepEqual(statusCalls.at(-1), { key: "subagents", value: "subagents: 1 done" });
+    shutdownHandlers(pi);
+  });
+
+  it("prints the transcript for /subagents watch outside TUI without calling custom", async () => {
+    const pi = makeFakePi();
+    registerBackgroundTools(pi);
+    const release = progressDeferredRun(
+      [{ type: "tool_start", tool: "read", summary: "read: src/a.ts" }],
+      "done",
+    );
+    const { ctx } = makeCtx();
+    await pi.tools
+      .get("subagent_start")
+      .execute("call-1", { agent: "scout", task: "look" }, undefined, undefined, ctx);
+
+    const print = makeCtx();
+    print.ctx.mode = "print";
+    print.ctx.ui.custom = () => {
+      throw new Error("custom must not be called in print mode");
+    };
+    await pi.commands.get("subagents").handler("watch bg-1", print.ctx);
+    assert.equal(print.notifications.length, 1);
+    assert.equal(print.notifications[0].level, "info");
+    assert.match(
+      print.notifications[0].text,
+      /^bg-1 \| scout \| running \| \d+s \| read: src\/a\.ts/,
+    );
+    assert.match(print.notifications[0].text, /started/);
+    assert.match(print.notifications[0].text, /read: src\/a\.ts/);
+
+    release();
+    await delay(0);
+    shutdownHandlers(pi);
+  });
+
+  it("records the herdr mirror address and shows the hint in /subagents output", async () => {
+    globalThis.__piSubagentWiring.herdrAddress = "t42";
+    const pi = makeFakePi();
+    registerBackgroundTools(pi);
+    const release = deferredRun("mirrored output");
+    const { ctx } = makeCtx();
+    await pi.tools
+      .get("subagent_start")
+      .execute("call-1", { agent: "scout", task: "look" }, undefined, undefined, ctx);
+
+    const list = makeCtx();
+    await pi.commands.get("subagents").handler("", list.ctx);
+    assert.match(
+      list.notifications[0].text,
+      /bg-1 \| single \| running \| agent: scout \| elapsed: \d+s \| writing response \| herdr: t42 \(hc attach t42\)/,
+    );
+
+    const one = makeCtx();
+    await pi.commands.get("subagents").handler("bg-1", one.ctx);
+    assert.deepEqual(one.notifications, [
+      {
+        text: "Run bg-1 still running (single). Activity: writing response | herdr: t42 (hc attach t42)",
+        level: "info",
+      },
+    ]);
+
+    release();
+    await delay(0);
+    const done = makeCtx();
+    await pi.commands.get("subagents").handler("bg-1", done.ctx);
+    assert.deepEqual(done.notifications, [
+      { text: "mirrored output | herdr: t42 (hc attach t42)", level: "info" },
+    ]);
     shutdownHandlers(pi);
   });
 });

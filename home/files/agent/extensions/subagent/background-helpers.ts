@@ -120,13 +120,26 @@ export function formatActiveRunsMessage(runs: readonly BackgroundRun[]): string 
 	return `${runs.length} ${label}: ${runs.map(formatRunIdentifier).join(", ")}`;
 }
 
-export function formatSubagentsFooterStatus(registry: BackgroundRunRegistry): string | undefined {
+const MAX_NAMED_ACTIVE_RUNS = 2;
+
+export function formatSubagentsFooterStatus(
+	registry: BackgroundRunRegistry,
+	activityOf?: (runId: string) => string | undefined,
+): string | undefined {
 	const active = registry.activeRuns();
 	const finishedCount = registry.finishedRuns().length;
 	if (active.length === 0 && finishedCount === 0) return undefined;
 	if (active.length === 0) return `subagents: ${finishedCount} done`;
-	if (finishedCount > 0) return `subagents: ${finishedCount} done, ${active.length} running`;
-	return `subagents: ${active.length} running (${active.map(formatRunIdentifier).join(", ")})`;
+	const named = active.slice(0, MAX_NAMED_ACTIVE_RUNS).map((run) => {
+		const agent = run.agents.length > 0 ? run.agents.join("+") : "unknown";
+		const activity = activityOf?.(run.id);
+		return activity ? `${agent} (${activity})` : agent;
+	});
+	const remaining = active.length - named.length;
+	if (remaining > 0) named.push(`+${remaining} more`);
+	const activeText = `${active.length} running: ${named.join(", ")}`;
+	if (finishedCount > 0) return `subagents: ${finishedCount} done, ${activeText}`;
+	return `subagents: ${activeText}`;
 }
 
 export function backgroundToolResult(

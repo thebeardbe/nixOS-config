@@ -12,6 +12,11 @@ import { writeProgramStatus } from "./program-status.ts";
 
 const FOOTER_STATUS_KEY = "subagents";
 const PROGRAM_STATUS_DEFER_MS = 0;
+const FOOTER_THROTTLE_MS = 250;
+
+export interface BackgroundStatusOptions {
+	activityOf?: (runId: string) => string | undefined;
+}
 
 export interface BackgroundStatusController {
 	captureContext(ctx: ExtensionToolContext): void;
@@ -19,21 +24,35 @@ export interface BackgroundStatusController {
 	scheduleUpdate(): void;
 	onStarted(): void;
 	onFinished(): void;
+	onActivity(): void;
 	shutdown(): void;
 }
 
-export function createBackgroundStatus(registry: BackgroundRunRegistry): BackgroundStatusController {
+export function createBackgroundStatus(
+	registry: BackgroundRunRegistry,
+	options: BackgroundStatusOptions = {},
+): BackgroundStatusController {
 	let latestContext: ExtensionToolContext | undefined;
 	let piAgentActive = false;
 	let overrodeProgramStatus = false;
 	let pendingTimer: ReturnType<typeof setTimeout> | undefined;
+	let footerTimer: ReturnType<typeof setTimeout> | undefined;
+	let lastFooterUpdate = 0;
 	let isShutdown = false;
 
+	const clearFooterTimer = (): void => {
+		if (footerTimer === undefined) return;
+		clearTimeout(footerTimer);
+		footerTimer = undefined;
+	};
+
 	const updateFooter = (): void => {
+		clearFooterTimer();
+		lastFooterUpdate = Date.now();
 		if (isShutdown) return;
 		const ui = latestContext?.ui;
 		if (!ui || typeof ui.setStatus !== "function") return;
-		ui.setStatus(FOOTER_STATUS_KEY, formatSubagentsFooterStatus(registry));
+		ui.setStatus(FOOTER_STATUS_KEY, formatSubagentsFooterStatus(registry, options.activityOf));
 	};
 
 	const applyProgramStatus = (): void => {
@@ -77,11 +96,26 @@ export function createBackgroundStatus(registry: BackgroundRunRegistry): Backgro
 		scheduleUpdate();
 	};
 
+	const onActivity = (): void => {
+		if (isShutdown) return;
+		const elapsed = Date.now() - lastFooterUpdate;
+		if (elapsed >= FOOTER_THROTTLE_MS) {
+			updateFooter();
+			return;
+		}
+		if (footerTimer !== undefined) return;
+		footerTimer = setTimeout(() => {
+			footerTimer = undefined;
+			updateFooter();
+		}, FOOTER_THROTTLE_MS - elapsed);
+	};
+
 	const shutdown = (): void => {
 		if (pendingTimer !== undefined) {
 			clearTimeout(pendingTimer);
 			pendingTimer = undefined;
 		}
+		clearFooterTimer();
 		if (overrodeProgramStatus) {
 			overrodeProgramStatus = false;
 			writeProgramStatus({ state: "done", app: "pi" }, latestContext?.mode);
@@ -99,6 +133,7 @@ export function createBackgroundStatus(registry: BackgroundRunRegistry): Backgro
 		scheduleUpdate,
 		onStarted,
 		onFinished,
+		onActivity,
 		shutdown,
 	};
 }

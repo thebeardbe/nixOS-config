@@ -28,6 +28,7 @@ const {
   deriveRunState,
   countFailedResults,
   formatRunStatus,
+  formatHerdrMirrorHint,
 } = await load(path.join("extensions", "subagent", "background-registry.ts"));
 
 const {
@@ -638,6 +639,67 @@ describe("formatRunStatus and formatStatus", () => {
     const registry = new BackgroundRunRegistry();
     assert.equal(registry.formatStatusFor("bg-99", 1_000), undefined);
   });
+
+  it("formatRunStatus appends activity only for running runs", () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startedRun(registry, { startedAt: 1_000 });
+    assert.equal(
+      formatRunStatus(run, 3_000, "bash: sleep 1"),
+      "bg-1 | single | running | agent: scout | elapsed: 2s | bash: sleep 1",
+    );
+    registry.complete(run.id, [makeResult()], 5_000);
+    assert.equal(
+      formatRunStatus(registry.get(run.id), 9_000, "bash: ignored"),
+      "bg-1 | single | completed | agent: scout | elapsed: 4s | failed: 0",
+    );
+  });
+
+  it("formatStatus and formatStatusFor pass activity per run id", () => {
+    const registry = new BackgroundRunRegistry();
+    const a = startedRun(registry, { startedAt: 1_000, agents: ["alpha"] });
+    const b = startedRun(registry, { startedAt: 2_000, agents: ["beta"] });
+    const activities = new Map([
+      [a.id, "bash: a"],
+      [b.id, "read: b.ts"],
+    ]);
+    const text = registry.formatStatus(1_500, (id) => activities.get(id));
+    assert.equal(
+      text,
+      [
+        "bg-2 | single | running | agent: beta | elapsed: 0s | read: b.ts",
+        "bg-1 | single | running | agent: alpha | elapsed: 0s | bash: a",
+      ].join("\n"),
+    );
+    assert.equal(
+      registry.formatStatusFor(a.id, 1_500, (id) => activities.get(id)),
+      "bg-1 | single | running | agent: alpha | elapsed: 0s | bash: a",
+    );
+  });
+
+  it("formatHerdrMirrorHint returns undefined without an address and formats one with it", () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startedRun(registry);
+    assert.equal(formatHerdrMirrorHint(run), undefined);
+    assert.equal(registry.setHerdrAddress("bg-unknown", "t1"), false);
+    assert.equal(registry.setHerdrAddress(run.id, ""), false);
+    assert.equal(registry.setHerdrAddress(run.id, "t37"), true);
+    assert.equal(formatHerdrMirrorHint(run), "herdr: t37 (hc attach t37)");
+  });
+
+  it("formatRunStatus includes the herdr mirror hint for running and finished runs", () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startedRun(registry, { startedAt: 1_000 });
+    registry.setHerdrAddress(run.id, "t37");
+    assert.equal(
+      formatRunStatus(run, 3_000, "bash: sleep 1"),
+      "bg-1 | single | running | agent: scout | elapsed: 2s | bash: sleep 1 | herdr: t37 (hc attach t37)",
+    );
+    registry.complete(run.id, [makeResult()], 5_000);
+    assert.equal(
+      formatRunStatus(registry.get(run.id), 9_000),
+      "bg-1 | single | completed | agent: scout | elapsed: 4s | failed: 0 | herdr: t37 (hc attach t37)",
+    );
+  });
 });
 
 describe("background helpers", () => {
@@ -854,19 +916,16 @@ describe("active-run and footer status formatters", () => {
 
   it("formatSubagentsFooterStatus lists active runs when none finished", () => {
     const registry = new BackgroundRunRegistry();
-    const alpha = startedRun(registry, { startedAt: 1, agents: ["builder"] });
-    assert.equal(
-      formatSubagentsFooterStatus(registry),
-      `subagents: 1 running (${alpha.id} builder)`,
-    );
-    const beta = startedRun(registry, {
+    startedRun(registry, { startedAt: 1, agents: ["builder"] });
+    assert.equal(formatSubagentsFooterStatus(registry), "subagents: 1 running: builder");
+    startedRun(registry, {
       startedAt: 2,
       mode: "parallel",
       agents: ["alpha", "beta"],
     });
     assert.equal(
       formatSubagentsFooterStatus(registry),
-      `subagents: 2 running (${beta.id} alpha+beta, ${alpha.id} builder)`,
+      "subagents: 2 running: alpha+beta, builder",
     );
   });
 
@@ -877,10 +936,78 @@ describe("active-run and footer status formatters", () => {
     assert.equal(formatSubagentsFooterStatus(registry), "subagents: 1 done");
 
     const second = startedRun(registry, { startedAt: 3, agents: ["reviewer"] });
-    assert.equal(formatSubagentsFooterStatus(registry), "subagents: 1 done, 1 running");
+    assert.equal(formatSubagentsFooterStatus(registry), "subagents: 1 done, 1 running: reviewer");
 
     registry.complete(second.id, [makeResult()], 4_000);
     assert.equal(formatSubagentsFooterStatus(registry), "subagents: 2 done");
+  });
+
+  it("formatSubagentsFooterStatus includes activity for one active run", () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startedRun(registry, { startedAt: 1, agents: ["builder"] });
+    const activityOf = (id) => (id === run.id ? "bash: sleep 1" : undefined);
+    assert.equal(
+      formatSubagentsFooterStatus(registry, activityOf),
+      "subagents: 1 running: builder (bash: sleep 1)",
+    );
+  });
+
+  it("formatSubagentsFooterStatus includes activity for two active runs and keeps finished count", () => {
+    const registry = new BackgroundRunRegistry();
+    const done = startedRun(registry, { startedAt: 1, agents: ["earlier"] });
+    registry.complete(done.id, [makeResult()], 2);
+    const first = startedRun(registry, { startedAt: 3, agents: ["builder"] });
+    const second = startedRun(registry, { startedAt: 4, agents: ["reviewer"] });
+    const activities = new Map([
+      [first.id, "bash: sleep 1"],
+      [second.id, "read: src/a.ts"],
+    ]);
+    assert.equal(
+      formatSubagentsFooterStatus(registry, (id) => activities.get(id)),
+      "subagents: 1 done, 2 running: reviewer (read: src/a.ts), builder (bash: sleep 1)",
+    );
+  });
+
+  it("formatSubagentsFooterStatus leaves runs without activity as plain agent names", () => {
+    const registry = new BackgroundRunRegistry();
+    const first = startedRun(registry, { startedAt: 1, agents: ["builder"] });
+    startedRun(registry, { startedAt: 2, agents: ["reviewer"] });
+    assert.equal(
+      formatSubagentsFooterStatus(registry, (id) => (id === first.id ? "writing response" : undefined)),
+      "subagents: 2 running: reviewer, builder (writing response)",
+    );
+  });
+
+  it("formatSubagentsFooterStatus names at most two active runs and appends +N more", () => {
+    const registry = new BackgroundRunRegistry();
+    const a = startedRun(registry, { startedAt: 1, agents: ["alpha"] });
+    const b = startedRun(registry, { startedAt: 2, agents: ["beta"] });
+    const c = startedRun(registry, { startedAt: 3, agents: ["gamma"] });
+    const activities = new Map([
+      [a.id, "bash: a"],
+      [b.id, "bash: b"],
+      [c.id, "bash: c"],
+    ]);
+    assert.equal(
+      formatSubagentsFooterStatus(registry, (id) => activities.get(id)),
+      "subagents: 3 running: gamma (bash: c), beta (bash: b), +1 more",
+    );
+    const done = startedRun(registry, { startedAt: 4, agents: ["earlier"] });
+    registry.complete(done.id, [makeResult()], 5);
+    assert.equal(
+      formatSubagentsFooterStatus(registry, (id) => activities.get(id)),
+      "subagents: 1 done, 3 running: gamma (bash: c), beta (bash: b), +1 more",
+    );
+  });
+
+  it("formatSubagentsFooterStatus supports a parallel run activity", () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startedRun(registry, { mode: "parallel", agents: ["alpha", "beta"] });
+    assert.equal(
+      formatSubagentsFooterStatus(registry, () => "write: /tmp/out.txt"),
+      "subagents: 1 running: alpha+beta (write: /tmp/out.txt)",
+    );
+    assert.ok(run.id);
   });
 });
 

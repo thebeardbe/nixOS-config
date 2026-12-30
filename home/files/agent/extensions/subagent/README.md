@@ -57,27 +57,134 @@ turn after `subagent_start` and let that message wake it: it must not call
 deliberately blocking the same turn, for example scripted sequencing, and
 duplicates the delivery after a normal start.
 
-## Footer status and `/subagents`
+## Live progress, log and footer
+
+`background-progress.ts` is a pure tracker (no pi, fs or process imports). It
+keeps the last 400 transcript entries derived from the child's JSON stream:
+tool starts (`bash: sleep 1`, `read: src/a.ts`), tool ends (`bash ok 1.2s:
+first output line`), assistant text snippets (first line, one per assistant
+`message_end`) and started/finished state entries. Entries strip control characters
+(replacing runs with one space), collapse whitespace and cap at 200 characters; every
+rendered line is sanitised again before reaching a terminal. The tracker exposes `entries`, `currentActivity`
+(the running tool summary, or `writing response` between tools), `start`,
+`append`, `finish` and `trim`. `renderProgressLines` turns a header plus entries
+into width-aware screen lines with optional height and scroll offset; the
+in-pi overlay and the herdr mirror share it.
+
+Each background run writes `/tmp/pi-subagents/<runId>.jsonl` (mode default).
+`progressLogPath(runId)` in `background-progress-log.ts` is the single path
+helper. The first line is `{"runId","mode","agents","cwd","startedAt"}`, each
+progress event adds `{"timestamp"}` to the normalized event, and the final
+line is `{"state","finishedAt"}`. Normalized events are `tool_start`
+(`{type,tool,summary}`), `tool_end` (`{type,tool,ok,durationMs?,text}`) and
+`assistant_text` (`{type,text}`). Writes are serialized and best effort: the
+first failure warns once and disables that run's log without failing the run.
+The log is bounded: once it grows past 800 lines it is rewritten atomically
+(temp file then rename in the same directory) to the start line plus the most
+recent 400 lines, preserving order and keeping the final line. The mirror reads
+it incrementally from the last byte offset, buffers a partial trailing line,
+and restarts parsing cleanly when the file is replaced (new inode) or shrinks.
+`session_start` removes logs older than 24 hours, ignoring cleanup errors.
 
 On background start and finish the extension sets
 `ctx.ui.setStatus("subagents", text)` on the latest tool context, guarded when
-that context has no usable `ui`. Examples: `subagents: 2 running (bg-21
-builder, bg-22 reviewer)`, `subagents: 1 done, 1 running`, or `subagents: 1
-done`. When there are no active or finished runs to show, it clears the status
-with `undefined`. Finished runs stay counted until the registry evicts them.
+that context has no usable `ui`. Active runs include current tool activity:
+`subagents: 1 running: builder (bash: sleep 1)`. Parallel runs name up to two
+active agents plus `+N more`; finished runs stay counted, for example
+`subagents: 1 done, 1 running: builder (bash: sleep 1)` or `subagents: 1 done`.
+When there are no active or finished runs, it clears the status with
+`undefined`. Activity updates are throttled to at most one footer repaint per
+250ms; start and finish repaint immediately. Finished runs stay counted until
+the registry evicts them.
 
 The `/subagents` command prints the run list using the registry formatter (one
 line per run with run id, mode, state, agents, elapsed and failed count for
-finished runs) plus a short summary line. `/subagents <runId>` prints that
-run's summary text, the same text `subagent_wait` returns, or an unknown-id
-message listing the known ids. It prints through `ctx.ui.notify`; the
-`subagent_status` tool remains the model-facing check.
+finished runs) plus a short summary line. Running rows append the current
+activity, for example `bg-3 | single | running | agent: builder | elapsed: 24s
+| bash: sleep 1`. `/subagents <runId>` prints that run's summary text, the same
+text `subagent_wait` returns, or for a running run the still-running line with
+its current activity; unknown ids print the known-ids message. It prints
+through `ctx.ui.notify`; the `subagent_status` tool remains the model-facing
+check and uses the same activity-aware formatter.
+
+## `/subagents watch [runId]`
+
+`/subagents watch` picks the most recent active run, else the most recent
+finished run. `/subagents watch <runId>` picks that run, and an unknown id
+prints the known-ids message. In TUI mode it opens a modal overlay through
+`ctx.ui.custom(..., { overlay: true })` rendering the shared progress helper:
+header with run id, agents, state, elapsed time and current tool, then the live
+transcript tail. Repaints are event-driven through a progress runtime listener,
+no polling. Keys: `tab`, `shift+tab`, `left` and `right` cycle active runs then
+recent finished runs (evict order); `up`/`down` and `pageUp`/`pageDown` scroll
+back through the transcript; `q` or `esc` closes the overlay. Non-TUI modes
+(print, json, rpc) never call `custom()` and print the rendered transcript lines
+through the command output instead.
+
+## Herdr mirror (`hc`)
+
+`SUBAGENTS_HERDR` controls the read-only herdr mirror. It defaults to `auto`:
+enabled unless the value is `off`, `0` or `false` (case-insensitive), so `auto`,
+`1`, `true` or unset all enable it. In auto mode the extension checks for `hc`
+on `PATH` and runs `hc server status --json`
+with a short timeout; only exit 0 with a JSON object whose `core` is an object
+with a non-empty string `id`, a positive numeric `pid` (either top-level `pid`,
+as in the real `{"core":{"id","name"},"pid":...,...}` shape, or `core.pid`),
+and, when present on `core` or at top level, a `state` of `live` or `running`
+counts as running. Anything else, including `{"core":{}}` or a stopped state,
+falls back silently to the pi viewer. A positive result is cached
+per session and re-checked only after a failure. When `hc` is missing or the core is stopped the extension is silent:
+no mirror, no warning, and the pi viewer keeps working.
+
+For each background run, once, `background-herdr.ts` launches a mirror terminal:
+
+```
+hc run --bg --json --rm --name sub-<runId>-<first agent> --cwd <cwd> \
+  node --experimental-strip-types <extension>/mirror.ts <runId>
+```
+
+The inherited environment keeps `HC_TERMINAL_ID`, and no `--no-parent` is
+passed, so the mirror is a child of this session's terminal and appears under
+the session in herdr-app. `--rm` removes it when it exits. Names follow hc's
+rule of 1-32 characters from `a-z 0-9 - _`; the first agent name is sanitised
+and the total is capped at 32. A launch failure (hc error, non-JSON output or
+timeout) warns once through the normal warning path and never blocks or fails
+the subagent run. If hc dies mid-run, only the mirror fails; the pi viewer and
+the run continue. The captured hc output is `{"address":"t39","agent":...,
+"parent":"t1","state":"live",...}`; the `address` is stored on the run.
+
+`mirror.ts` polls `/tmp/pi-subagents/<runId>.jsonl` every 300ms (no `fs.watch`)
+and parses the start line, events and finished line incrementally through the
+shared tracker, so it renders the same transcript as the pi overlay. It
+validates `runId` against `^[A-Za-z0-9_-]+$` before building the log path and
+exits non-zero with a usage error otherwise. The header shows
+run id, mode, agent(s), state, elapsed time and current activity; below it is
+the transcript tail sized to `process.stdout.columns` and `rows` (defaults
+80x24). It clears the screen and homes the cursor on change or once a second
+for the elapsed timer. At start it emits OSC 7501 `working` with app
+`pi-subagent` and a message such as `bg-3 builder`; when the finished line
+appears it renders the final frame, emits OSC 7501 `done`, waits a 2 second
+grace so an attached viewer sees the end, then exits 0. If the log has not
+appeared within about 10 seconds it prints a clear waiting/failed message and
+exits non-zero. `SIGINT` and `SIGTERM` exit cleanly and emit `done`.
+
+Two fail-safe timeouts exit an orphaned mirror if the parent pi dies mid-run: a
+maximum overall lifetime of 2 hours (`SUBAGENTS_MIRROR_MAX_MS` overrides, in
+milliseconds) and a stall timeout when the log has not grown for 60 minutes
+(`SUBAGENTS_MIRROR_STALL_MS` overrides). On either it renders a clear final
+line, emits OSC 7501 `done`, and exits non-zero.
+
+The mirror address appears as a suffix in `/subagents` listing rows and in
+`/subagents <runId>` output: `| herdr: t37 (hc attach t37)`. `/subagents watch`
+inside pi stays available when hc is running, so both viewers can be used at
+the same time.
 
 ## HC program status
 
 herdr-core derives terminal status only from the program's OSC 7501 reports.
-`program-status.ts` formats the same sequence pi uses:
-`\x1b]7501;state=<working|done|idle>:app=pi[:msg=<base64 message>]\x1b\\`.
+`program-status.ts` formats the shared sequence for app `pi` and the mirror's
+app `pi-subagent`:
+`\x1b]7501;state=<working|done|idle>:app=<pi|pi-subagent>[:msg=<base64 message>]\x1b\\`.
 Messages replace runs of control characters with one space, then trim and cap
 at 2048 UTF-8 bytes, matching pi's formatter.
 
@@ -107,12 +214,19 @@ shutting down, then stops all further writes and footer updates.
 |---|---|
 | `index.ts` | foreground `subagent` tool definition and dispatch |
 | `background.ts` | the four background tools, pi event glue and command wiring |
+| `background-launch.ts` | starts one background run and forwards child progress events |
+| `background-herdr.ts` | hc detection, mirror launch args/name builder and launch controller |
+| `mirror.ts` | read-only herdr progress terminal (incremental reader use, frame renderer, OSC status, timeouts) |
 | `background-lifecycle.ts` | terminal state, waiters, announcements, shutdown (no pi import) |
 | `background-registry.ts` | pure in-memory run registry, ids, caps, retention, status text |
+| `background-progress.ts` | pure progress tracker, formatting and width-aware render helper |
+| `background-progress-log.ts` | `/tmp/pi-subagents` log path, bounded JSONL writer, parser/incremental reader and 24h cleanup |
+| `background-progress-runtime.ts` | per-run tracker, log writer and live listeners |
 | `background-helpers.ts` | timeout clamping, summary/details builders, status text, completed-event type |
 | `background-status.ts` | footer status and deferred OSC 7501 status controller |
-| `background-command.ts` | human-facing `/subagents` command |
-| `program-status.ts` | OSC 7501 formatting and gated stdout writer |
+| `background-command.ts` | human-facing `/subagents` command and `watch` routing |
+| `background-watch.ts` | in-pi watch overlay and non-TUI transcript output |
+| `program-status.ts` | shared OSC 7501 formatting and gated stdout writer |
 | `limits.ts`, `shared.ts`, `results.ts`, `summary.ts` | pieces shared by both families |
 | `run.ts` | spawning one child `pi` process in JSON mode |
 | `params.ts` | tool schemas |

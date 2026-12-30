@@ -89,9 +89,65 @@ describe("extensions/subagent/README.md", () => {
   });
 
   it("lists the new background modules in its file table", () => {
-    for (const file of ["background-status.ts", "background-command.ts", "program-status.ts"]) {
+    for (const file of [
+      "background-status.ts",
+      "background-command.ts",
+      "program-status.ts",
+      "background-progress.ts",
+      "background-progress-log.ts",
+      "background-progress-runtime.ts",
+      "background-launch.ts",
+      "background-watch.ts",
+      "background-herdr.ts",
+      "mirror.ts",
+    ]) {
       assert.equal(SUBAGENT_README.includes(file), true, `README should mention ${file}`);
     }
+  });
+
+  it("documents the progress log path, JSONL shape and 24h cleanup", () => {
+    const text = normalize(SUBAGENT_README);
+    assert.match(text, /\/tmp\/pi-subagents\/<runId>\.jsonl/);
+    assert.match(text, /`progressLogPath\(runId\)`/);
+    assert.match(text, /last 400 transcript entries/);
+    assert.match(text, /cap at 200 characters/);
+    assert.match(text, /first failure warns once and disables that run's log/);
+    assert.match(text, /older than 24 hours/);
+  });
+
+  it("documents footer activity, throttling and /subagents activity lines", () => {
+    const text = normalize(SUBAGENT_README);
+    assert.match(text, /subagents: 1 running: builder \(bash: sleep 1\)/);
+    assert.match(text, /\+N more/);
+    assert.match(text, /250ms/);
+    assert.match(text, /still-running line with its current activity/i);
+    assert.match(text, /\| herdr: t37 \(hc attach t37\)/);
+  });
+
+  it("documents /subagents watch selection, overlay options, keys and non-TUI behaviour", () => {
+    const text = normalize(SUBAGENT_README);
+    assert.match(text, /most recent active run, else the most recent finished run/i);
+    assert.match(text, /`ctx\.ui\.custom\(\.\.\., \{ overlay: true \}\)`/);
+    assert.match(text, /`tab`, `shift\+tab`, `left` and `right`/);
+    assert.match(text, /`q` or `esc` closes the overlay/);
+    assert.match(text, /Non-TUI modes \(print, json, rpc\) never call `custom\(\)`/i);
+  });
+
+  it("documents SUBAGENTS_HERDR, mirror naming/parent rules, detection and grace", () => {
+    const text = normalize(SUBAGENT_README);
+    assert.match(text, /`SUBAGENTS_HERDR` controls/);
+    assert.match(text, /defaults to `auto`/);
+    assert.match(text, /enabled unless the value is `off`, `0` or `false`/i);
+    assert.match(text, /hc server status --json/);
+    assert.match(text, /cached per session/);
+    assert.match(text, /hc run --bg --json --rm --name sub-<runId>-<first agent> --cwd/);
+    assert.match(text, /no `--no-parent` is passed/);
+    assert.match(text, /1-32 characters from `a-z 0-9 - _`/);
+    assert.match(text, /capped at 32/);
+    assert.match(text, /launch failure .* warns once/i);
+    assert.match(text, /OSC 7501 `working` with app `pi-subagent`/);
+    assert.match(text, /waits a 2 second grace/);
+    assert.match(text, /10 seconds/);
   });
 
   it("contains no em-dashes in the user-facing docs", () => {

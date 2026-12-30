@@ -5,139 +5,97 @@
  */
 
 import * as path from "node:path";
-import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
+import { type AgentScope, discoverAgents } from "./agents.ts";
 import {
 	backgroundToolResult as toolResult,
 	clampTimeout,
 	detailsForIds,
 	emptyRunDetails,
 	knownIdsText,
-	makeFailedResult,
 	runDetails,
 	summarizeRun,
 	type BackgroundRunDetails,
 } from "./background-helpers.ts";
 import { registerSubagentsCommand } from "./background-command.ts";
+import { createHerdrMirror } from "./background-herdr.ts";
+import { launchBackgroundRun } from "./background-launch.ts";
 import {
 	createBackgroundLifecycle,
 	type BackgroundLifecycleSink,
 	type BackgroundTerminalOutcome,
 } from "./background-lifecycle.ts";
+import { createBackgroundProgressRuntime } from "./background-progress-runtime.ts";
 import {
 	BackgroundRunRegistry,
 	type BackgroundRun,
 	type BackgroundRunMode,
 } from "./background-registry.ts";
 import { createBackgroundStatus } from "./background-status.ts";
-import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionToolContext, getAgentDir } from "@earendil-works/pi-coding-agent";
-import { MAX_CONCURRENCY, MAX_PARALLEL_TASKS } from "./limits.ts";
+import { CONFIG_DIR_NAME, type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { MAX_PARALLEL_TASKS } from "./limits.ts";
 import {
 	SubagentCancelParams,
 	SubagentStartParams,
 	SubagentStatusParams,
 	SubagentWaitParams,
-	type SubagentStartArgs,
 } from "./params.ts";
-import { isFailedResult, type SingleResult, type SubagentDetails } from "./results.ts";
-import { type DispatchDefaults, runSingleAgent } from "./run.ts";
-import { confirmProjectLocalAgents, mapWithConcurrencyLimit } from "./shared.ts";
+import { isFailedResult, type SingleResult } from "./results.ts";
+import type { DispatchDefaults } from "./run.ts";
+import { confirmProjectLocalAgents } from "./shared.ts";
 
 export function registerBackgroundTools(pi: ExtensionAPI): void {
 	const registry = new BackgroundRunRegistry();
-	const status = createBackgroundStatus(registry);
+	const progress = createBackgroundProgressRuntime();
+	const herdr = createHerdrMirror();
+	const activityOf = (runId: string): string | undefined => progress.activityOf(runId);
+	const status = createBackgroundStatus(registry, { activityOf });
 	const sink: BackgroundLifecycleSink = {
 		emit: (eventName, payload) => pi.events.emit(eventName, payload),
 		sendMessage: (message, options) => pi.sendMessage(message, options),
 	};
 	const lifecycle = createBackgroundLifecycle({ sink, clock: () => Date.now(), registry });
+	const outcomeSummary = (outcome: BackgroundTerminalOutcome): string | undefined => {
+		if (outcome.state === "cancelled") return undefined;
+		const failed = outcome.results.filter((result) => isFailedResult(result)).length;
+		if (outcome.state === "failed" && failed > 0) return `${failed}/${outcome.results.length} failed`;
+		if (outcome.results.length === 1) return outcome.results[0].agent;
+		return `${outcome.results.length} agents`;
+	};
 	const recordOutcome = (
 		runId: string,
 		outcome: BackgroundTerminalOutcome,
 	): BackgroundRun | undefined => {
 		const finished = lifecycle.recordOutcome(runId, outcome);
-		if (finished) status.onFinished();
+		if (finished) {
+			progress.finish(
+				runId,
+				finished.state,
+				outcomeSummary(outcome),
+				finished.finishedAt ?? Date.now(),
+			);
+			progress.prune(registry.knownIds());
+			status.onFinished();
+		}
 		return finished;
 	};
 	let acceptingWarnings = true;
 
-	const launch = (
-		ctx: ExtensionToolContext,
-		runId: string,
-		mode: BackgroundRunMode,
-		agentScope: AgentScope,
-		projectAgentsDir: string | null,
-		agents: AgentConfig[],
-		dispatchDefaults: DispatchDefaults,
-		params: SubagentStartArgs,
-		controller: AbortController,
-		reportWarning: (message: string) => void,
-	): void => {
-		const makeDetails = (results: SingleResult[]): SubagentDetails => ({
-			mode,
-			agentScope,
-			projectAgentsDir,
-			results,
-		});
-
-		const runOne = async (agentName: string, task: string, cwd: string | undefined): Promise<SingleResult> => {
-			try {
-				return await runSingleAgent(
-					ctx.cwd,
-					dispatchDefaults,
-					agents,
-					agentName,
-					task,
-					cwd,
-					undefined,
-					controller.signal,
-					undefined,
-					makeDetails,
-					reportWarning,
-				);
-			} catch (error) {
-				if (controller.signal.aborted) throw error;
-				const message = error instanceof Error ? error.message : String(error);
-				reportWarning(`Background run ${runId} (${agentName}) failed: ${message}`);
-				return makeFailedResult(agentName, task, message);
-			}
-		};
-
-		void (async () => {
-			try {
-				const results =
-					mode === "single"
-						? [await runOne(params.agent ?? "", params.task ?? "", params.cwd)]
-						: await mapWithConcurrencyLimit(params.tasks ?? [], MAX_CONCURRENCY, (item) =>
-								runOne(item.agent, item.task, item.cwd),
-							);
-				// Results that arrived beat an abort: cancel must never drop a finished run's output.
-				if (results.length === 0 && controller.signal.aborted) {
-					recordOutcome(runId, { state: "cancelled" });
-					return;
-				}
-				recordOutcome(runId, {
-					state: results.some((result) => isFailedResult(result)) ? "failed" : "completed",
-					results,
-				});
-			} catch (error) {
-				if (controller.signal.aborted) {
-					recordOutcome(runId, { state: "cancelled" });
-					return;
-				}
-				const message = error instanceof Error ? error.message : String(error);
-				reportWarning(`Background run ${runId} failed: ${message}`);
-				const fallback =
-					mode === "single"
-						? [makeFailedResult(params.agent ?? "", params.task ?? "", message)]
-						: (params.tasks ?? []).map((item) => makeFailedResult(item.agent, item.task, message));
-				recordOutcome(runId, { state: "failed", results: fallback });
-			}
-		})();
-	};
-
+	pi.on("session_start", () => {
+		herdr.resetSession();
+		progress.cleanup();
+	});
 	pi.on("session_shutdown", () => {
 		acceptingWarnings = false;
+		herdr.resetSession();
+		const activeIds = registry.activeRuns().map((run) => run.id);
 		lifecycle.shutdown();
+		for (const runId of activeIds) {
+			const run = registry.get(runId);
+			if (run && run.state !== "running") {
+				progress.finish(runId, run.state, undefined, run.finishedAt ?? Date.now());
+			}
+		}
+		progress.prune(registry.knownIds());
 		status.shutdown();
 	});
 	pi.on("agent_start", () => {
@@ -235,18 +193,33 @@ export function registerBackgroundTools(pi: ExtensionAPI): void {
 			});
 			if (!started.ok) return toolResult(started.reason, makeDetails([]), true);
 
-			launch(
-				ctx,
-				started.run.id,
+			progress.start(started.run, ctx.cwd, reportWarning);
+			herdr.launch({
+				target: {
+					runId: started.run.id,
+					firstAgent: requestedNames[0] ?? "agent",
+					cwd: ctx.cwd,
+				},
+				warn: reportWarning,
+				onAddress: (address) => {
+					registry.setHerdrAddress(started.run.id, address);
+				},
+			});
+			launchBackgroundRun({
+				cwd: ctx.cwd,
+				runId: started.run.id,
 				mode,
 				agentScope,
-				discovery.projectAgentsDir,
+				projectAgentsDir: discovery.projectAgentsDir,
 				agents,
 				dispatchDefaults,
 				params,
-				started.controller,
+				controller: started.controller,
 				reportWarning,
-			);
+				recordOutcome,
+				progress,
+				onProgressActivity: () => status.onActivity(),
+			});
 			status.onStarted();
 			return toolResult(`Started ${started.run.id} (${mode}).`, makeDetails([], started.run.id));
 		},
@@ -271,9 +244,9 @@ export function registerBackgroundTools(pi: ExtensionAPI): void {
 						true,
 					);
 				}
-				return toolResult(registry.formatStatusFor(params.runId, now) ?? "", runDetails(run));
+				return toolResult(registry.formatStatusFor(params.runId, now, activityOf) ?? "", runDetails(run));
 			}
-			return toolResult(registry.formatStatus(now), emptyRunDetails(undefined));
+			return toolResult(registry.formatStatus(now, activityOf), emptyRunDetails(undefined));
 		},
 	});
 
@@ -366,5 +339,5 @@ export function registerBackgroundTools(pi: ExtensionAPI): void {
 		},
 	});
 
-	registerSubagentsCommand(pi, registry);
+	registerSubagentsCommand(pi, registry, progress);
 }

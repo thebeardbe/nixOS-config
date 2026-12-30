@@ -87,10 +87,10 @@ function makeCtx() {
   };
 }
 
-async function setup() {
+async function setup(progress) {
   const registry = new BackgroundRunRegistry();
   const pi = makeFakePi();
-  registerSubagentsCommand(pi, registry);
+  registerSubagentsCommand(pi, registry, progress);
   assert.equal(pi.registered.length, 1);
   const definition = pi.registered[0].definition;
   return { registry, pi, definition };
@@ -276,6 +276,131 @@ describe("/subagents with a run id", () => {
     await definition.handler("bg-404", ctx);
     assert.deepEqual(notifications, [
       { text: "Unknown run id: bg-404. Known ids: none", level: "warning" },
+    ]);
+  });
+});
+
+
+describe("/subagents activity and herdr output", () => {
+  function fakeProgress(getActivity) {
+    return { activityOf: (runId) => getActivity(runId) };
+  }
+
+  it("includes the current activity on running rows of the list", async () => {
+    let activity = "bash: sleep 1";
+    const { registry, definition } = await setup(fakeProgress(() => activity));
+    const active = startRun(registry, { agents: ["scout"], startedAt: Date.now() - 2_000 });
+    const finished = startRun(registry, { agents: ["other"], startedAt: Date.now() - 5_000 });
+    registry.complete(finished.id, [makeResult()], Date.now() - 1_000);
+
+    const { ctx, notifications } = makeCtx();
+    await definition.handler("", ctx);
+    const lines = notifications[0].text.split("\n");
+    assert.match(
+      lines[0],
+      new RegExp(`^${active.id} \\| single \\| running \\| agent: scout \\| elapsed: \\d+s \\| bash: sleep 1$`),
+    );
+    assert.doesNotMatch(lines[1], /bash: sleep 1/);
+    activity = undefined;
+    const second = makeCtx();
+    await definition.handler("", second.ctx);
+    assert.match(second.notifications[0].text.split("\n")[0], /\| elapsed: \d+s$/);
+  });
+
+  it("includes the activity in the still-running line for a run id", async () => {
+    const { registry, definition } = await setup(fakeProgress(() => "bash: sleep 1"));
+    const run = startRun(registry, { startedAt: Date.now() - 1_000 });
+    const { ctx, notifications } = makeCtx();
+
+    await definition.handler(run.id, ctx);
+    assert.deepEqual(notifications, [
+      {
+        text: `Run ${run.id} still running (single). Activity: bash: sleep 1`,
+        level: "info",
+      },
+    ]);
+  });
+
+  it("omits the activity suffix when no activity is known", async () => {
+    const { registry, definition } = await setup(fakeProgress(() => undefined));
+    const run = startRun(registry, { startedAt: Date.now() - 1_000 });
+    const { ctx, notifications } = makeCtx();
+
+    await definition.handler(run.id, ctx);
+    assert.deepEqual(notifications, [
+      { text: `Run ${run.id} still running (single).`, level: "info" },
+    ]);
+  });
+
+  it("appends the herdr hint to listing rows and both run-id outputs", async () => {
+    const { registry, definition } = await setup(fakeProgress(() => "bash: sleep 1"));
+    const running = startRun(registry, { startedAt: Date.now() - 1_000 });
+    registry.setHerdrAddress(running.id, "t37");
+    const finished = startRun(registry, { startedAt: Date.now() - 2_000 });
+    registry.setHerdrAddress(finished.id, "t38");
+    registry.complete(finished.id, [makeResult({ messages: [assistantMessage("summary text")] })], Date.now());
+
+    const list = makeCtx();
+    await definition.handler("", list.ctx);
+    const lines = list.notifications[0].text.split("\n");
+    assert.match(lines[0], /\| bash: sleep 1 \| herdr: t37 \(hc attach t37\)$/);
+    assert.match(lines[1], /\| herdr: t38 \(hc attach t38\)$/);
+
+    const one = makeCtx();
+    await definition.handler(running.id, one.ctx);
+    assert.deepEqual(one.notifications, [
+      {
+        text: `Run ${running.id} still running (single). Activity: bash: sleep 1 | herdr: t37 (hc attach t37)`,
+        level: "info",
+      },
+    ]);
+
+    const done = makeCtx();
+    await definition.handler(finished.id, done.ctx);
+    assert.deepEqual(done.notifications, [
+      { text: "summary text | herdr: t38 (hc attach t38)", level: "info" },
+    ]);
+  });
+
+  it("routes watch to the watch handler and renders non-TUI transcripts", async () => {
+    let customCalls = 0;
+    const entries = [
+      { kind: "state", text: "started" },
+      { kind: "tool_start", text: "bash: sleep 1" },
+    ];
+    const progress = {
+      activityOf: () => "bash: sleep 1",
+      getTracker: () => ({ currentActivity: "bash: sleep 1", entries }),
+    };
+    const { registry, definition } = await setup(progress);
+    const run = startRun(registry, { startedAt: Date.now() });
+    const { ctx, notifications } = makeCtx();
+    ctx.mode = "print";
+    ctx.ui.custom = () => {
+      customCalls += 1;
+      throw new Error("custom must not be called outside TUI");
+    };
+
+    await definition.handler(`watch ${run.id}`, ctx);
+    assert.equal(customCalls, 0);
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].level, "info");
+    assert.match(notifications[0].text, /bg-1 \| scout \| running \| \d+s \| bash: sleep 1/);
+    assert.match(notifications[0].text, /bash: sleep 1/);
+    assert.match(notifications[0].text, /started/);
+  });
+
+  it("reports no runs and unknown ids for the watch subcommand", async () => {
+    const { registry, definition } = await setup(fakeProgress(() => undefined));
+    const empty = makeCtx();
+    await definition.handler("watch", empty.ctx);
+    assert.deepEqual(empty.notifications, [{ text: "No background runs.", level: "info" }]);
+
+    const run = startRun(registry, { startedAt: Date.now() - 1_000 });
+    const unknown = makeCtx();
+    await definition.handler("watch bg-404", unknown.ctx);
+    assert.deepEqual(unknown.notifications, [
+      { text: `Unknown run id: bg-404. Known ids: ${run.id}`, level: "warning" },
     ]);
   });
 });

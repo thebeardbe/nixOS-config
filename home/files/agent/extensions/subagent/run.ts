@@ -1,9 +1,6 @@
 /**
- * Running a subagent child, and the result shape the child produces.
- *
- * One child is spawned per dispatch: a separate `pi` process in JSON mode whose
- * events are collected into a SingleResult. The presentation of those results
- * lives in render.ts; this module only produces them.
+ * Running a subagent child and collecting its JSON-mode events into a
+ * SingleResult. Presentation lives in render.ts.
  */
 
 import { spawn } from "node:child_process";
@@ -12,6 +9,12 @@ import * as path from "node:path";
 import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 import type { AgentConfig } from "./agents.ts";
+import {
+	createAssistantTextEvent,
+	createToolEndEvent,
+	createToolStartEvent,
+	type ProgressEvent,
+} from "./background-progress.ts";
 import { writeAppendedPrompt } from "./prompt.ts";
 import { getFinalOutput, type SingleResult, type SubagentDetails } from "./results.ts";
 
@@ -55,30 +58,15 @@ export interface ForwardedExtensions {
 }
 
 /**
- * Child arguments for the extensions the parent session was started with.
- *
- * pi offers no way for an extension to learn which extensions the session
- * loaded, so the list is supplied explicitly through PI_SUBAGENT_EXTENSIONS:
- * absolute file paths, separated by the platform path delimiter. Without it a
- * child runs with its own extension discovery only, and the guards that limit
- * what the coordinator may do (role firewall, plan gate, file-size budget) are
- * missing from the process that actually writes files.
- *
- * Entries are validated, not trusted. A relative path resolves against the
- * child's working directory, which is the project being delegated into, so it
- * can silently load a different file than the parent meant; silently loading
- * the wrong guard is worse than skipping it. A path that does not exist is dead
- * weight. Both are skipped and named in a warning. An unset variable, or one
- * with no usable entry, adds nothing at all: forwarding is a no-op for every
- * setup that never exports it.
+ * Child arguments for extensions the parent was started with, supplied via
+ * PI_SUBAGENT_EXTENSIONS as absolute paths separated by the path delimiter.
+ * Entries are validated: relative or missing paths are skipped with a warning,
+ * and an unset variable is a no-op.
  */
 export function forwardedExtensionArgs(raw: string | undefined): ForwardedExtensions {
 	const args: string[] = [];
 	const warnings: string[] = [];
-	// A trailing or doubled delimiter yields an empty segment, which is not an
-	// entry, so it is skipped without a complaint. Whitespace-only segments are
-	// the same shape of mistake, while a real path may legitimately contain
-	// spaces and is never trimmed.
+	// Empty segments from doubled delimiters are skipped; real paths keep spaces.
 	for (const entry of (raw ?? "").split(path.delimiter)) {
 		if (!entry.trim()) continue;
 
@@ -100,6 +88,7 @@ export function forwardedExtensionArgs(raw: string | undefined): ForwardedExtens
 }
 
 export type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
+export type OnProgressCallback = (event: ProgressEvent) => void;
 
 export interface DispatchDefaults {
 	model?: string;
@@ -118,6 +107,7 @@ export async function runSingleAgent(
 	onUpdate: OnUpdateCallback | undefined,
 	makeDetails: (results: SingleResult[]) => SubagentDetails,
 	onWarning: ((message: string) => void) | undefined,
+	onProgress?: OnProgressCallback,
 ): Promise<SingleResult> {
 	const agent = agents.find((a) => a.name === agentName);
 
@@ -135,11 +125,7 @@ export async function runSingleAgent(
 		};
 	}
 
-	// A subagent has one fixed job: discovered skills, slash-command templates and
-	// the global policy are weight it cannot act on (~4300 of the ~4725 tokens a
-	// child used to inherit, measured rather than assumed). Project conventions are
-	// kept because that is where a codebase's own rules live: ./prompt.ts appends
-	// them, which is what makes --no-context-files safe here.
+	// Skills and templates are dead weight for a fixed job; project rules arrive via prompt.ts.
 	const args: string[] = ["--mode", "json", "-p", "--no-session", "--no-skills", "--no-prompt-templates", "--no-context-files"];
 	const inheritsDispatchConfig = !agent.model;
 	const model = agent.profileModel ?? agent.model ?? dispatchDefaults.model;
@@ -149,9 +135,7 @@ export async function runSingleAgent(
 	}
 	if (agent.tools && agent.tools.length > 0) args.push("--tools", agent.tools.join(","));
 
-	// Guards the parent session was started with must reach the child too, or
-	// the coordinator is the only process they protect. See
-	// forwardedExtensionArgs for the format and why it is an env var.
+	// Parent guards must reach the child too; format lives in forwardedExtensionArgs.
 	const forwardedExtensions = forwardedExtensionArgs(process.env[EXTENSIONS_ENV]);
 	for (const warning of forwardedExtensions.warnings) {
 		if (reportedExtensionEntries.has(warning)) continue;
@@ -233,6 +217,10 @@ export async function runSingleAgent(
 						if (!currentResult.model && msg.model) currentResult.model = msg.model;
 						if (msg.stopReason) currentResult.stopReason = msg.stopReason;
 						if (msg.errorMessage) currentResult.errorMessage = msg.errorMessage;
+						if (onProgress) {
+							const progressEvent = createAssistantTextEvent(msg);
+							if (progressEvent) onProgress(progressEvent);
+						}
 					}
 					emitUpdate();
 				}
@@ -240,6 +228,20 @@ export async function runSingleAgent(
 				if (event.type === "tool_result_end" && event.message) {
 					currentResult.messages.push(event.message as Message);
 					emitUpdate();
+				}
+
+				if (!onProgress) return;
+				if (event.type === "tool_execution_start") {
+					onProgress(createToolStartEvent(String(event.toolName ?? "tool"), event.args));
+				} else if (event.type === "tool_execution_end") {
+					onProgress(
+						createToolEndEvent({
+							toolName: String(event.toolName ?? "tool"),
+							isError: Boolean(event.isError),
+							durationMs: typeof event.durationMs === "number" ? event.durationMs : undefined,
+							result: event.result,
+						}),
+					);
 				}
 			};
 

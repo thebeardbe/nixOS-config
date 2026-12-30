@@ -1,27 +1,6 @@
 /**
- * In-memory registry for background subagent runs.
- *
- * Pure bookkeeping: no pi imports, no child processes and no wall-clock calls.
- * Callers pass every timestamp in, which keeps ordering, elapsed-time text and
- * eviction deterministic in tests. Spawning and announcement live in
- * background.ts.
- *
- * Exported API:
- *   class BackgroundRunRegistry
- *     start(input: StartBackgroundRunInput): StartBackgroundRunResult
- *     complete(runId, results, finishedAt): BackgroundRun | undefined
- *     cancel(runId, finishedAt): CancelBackgroundRunResult
- *     get(runId): BackgroundRun | undefined
- *     list(): BackgroundRun[]              running first, then finished, newest first
- *     activeRuns(): BackgroundRun[]
- *     finishedRuns(): BackgroundRun[]
- *     knownIds(): string[]
- *     formatStatus(now): string            one line per known run
- *     formatStatusFor(runId, now): string | undefined
- *   deriveRunState(results): "completed" | "failed"
- *   countFailedResults(results): number
- *   formatRunStatus(run, now): string
- *   MAX_FINISHED_RUNS = 20
+ * Pure in-memory registry for background subagent runs. Callers pass every
+ * timestamp in, so ordering, elapsed text and eviction stay deterministic.
  */
 
 import type { AgentScope } from "./agents.ts";
@@ -46,6 +25,7 @@ export interface BackgroundRun {
 	state: BackgroundRunState;
 	startedAt: number;
 	finishedAt?: number;
+	herdrAddress?: string;
 	results: SingleResult[];
 }
 
@@ -84,7 +64,12 @@ function compareNewestFirst(a: BackgroundRun, b: BackgroundRun, useFinishedAt: b
 	return sequenceOf(b.id) - sequenceOf(a.id);
 }
 
-export function formatRunStatus(run: BackgroundRun, now: number): string {
+export function formatHerdrMirrorHint(run: BackgroundRun): string | undefined {
+	if (!run.herdrAddress) return undefined;
+	return `herdr: ${run.herdrAddress} (hc attach ${run.herdrAddress})`;
+}
+
+export function formatRunStatus(run: BackgroundRun, now: number, activity?: string): string {
 	const end = run.finishedAt ?? now;
 	const elapsedSeconds = Math.max(0, Math.floor((end - run.startedAt) / MS_PER_SECOND));
 	const agentsLabel = run.mode === "single" ? "agent" : "agents";
@@ -96,6 +81,9 @@ export function formatRunStatus(run: BackgroundRun, now: number): string {
 		`elapsed: ${elapsedSeconds}s`,
 	];
 	if (run.state !== "running") parts.push(`failed: ${countFailedResults(run.results)}`);
+	if (run.state === "running" && activity) parts.push(activity);
+	const herdrHint = formatHerdrMirrorHint(run);
+	if (herdrHint) parts.push(herdrHint);
 	return parts.join(" | ");
 }
 
@@ -158,6 +146,13 @@ export class BackgroundRunRegistry {
 		return this.runs.get(runId);
 	}
 
+	setHerdrAddress(runId: string, address: string): boolean {
+		const run = this.runs.get(runId);
+		if (!run || !address) return false;
+		run.herdrAddress = address;
+		return true;
+	}
+
 	activeRuns(): BackgroundRun[] {
 		return Array.from(this.runs.values())
 			.filter((run) => run.state === "running")
@@ -178,15 +173,19 @@ export class BackgroundRunRegistry {
 		return this.list().map((run) => run.id);
 	}
 
-	formatStatus(now: number): string {
+	formatStatus(now: number, activityOf?: (runId: string) => string | undefined): string {
 		const runs = this.list();
 		if (runs.length === 0) return "No background runs.";
-		return runs.map((run) => formatRunStatus(run, now)).join("\n");
+		return runs.map((run) => formatRunStatus(run, now, activityOf?.(run.id))).join("\n");
 	}
 
-	formatStatusFor(runId: string, now: number): string | undefined {
+	formatStatusFor(
+		runId: string,
+		now: number,
+		activityOf?: (runId: string) => string | undefined,
+	): string | undefined {
 		const run = this.get(runId);
-		return run ? formatRunStatus(run, now) : undefined;
+		return run ? formatRunStatus(run, now, activityOf?.(run.id)) : undefined;
 	}
 
 	private markFinished(runId: string): void {

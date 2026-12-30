@@ -7,10 +7,11 @@
 
 export type ProgramStatusState = "working" | "done" | "idle";
 export type ProgramStatusMode = "tui" | "rpc" | "json" | "print";
+export type ProgramStatusApp = "pi" | "pi-subagent";
 
 export interface ProgramStatus {
 	state: ProgramStatusState;
-	app: "pi";
+	app: ProgramStatusApp;
 	message?: string;
 }
 

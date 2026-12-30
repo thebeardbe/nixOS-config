@@ -123,7 +123,7 @@ function makeContext(options = {}) {
   return { ctx, statuses, notifications };
 }
 
-function makeController(t, registry = new BackgroundRunRegistry(), env = { hc: "herdr-test" }) {
+function makeController(t, registry = new BackgroundRunRegistry(), env = { hc: "herdr-test" }, options = {}) {
   resetWrites();
   const originalStatus = process.env.PI_PROGRAM_STATUS;
   const originalHerdrId = process.env.HC_TERMINAL_ID;
@@ -135,7 +135,7 @@ function makeController(t, registry = new BackgroundRunRegistry(), env = { hc: "
   };
   let status;
   try {
-    status = createBackgroundStatus(registry);
+    status = createBackgroundStatus(registry, options);
   } catch (error) {
     restore();
     throw error;
@@ -388,7 +388,7 @@ describe("background status controller", () => {
     status.onStarted();
     assert.deepEqual(statuses.at(-1), {
       key: "subagents",
-      value: "subagents: 1 running (bg-1 builder)",
+      value: "subagents: 1 running: builder",
     });
 
     registry.complete(run.id, [], 2_000);
@@ -409,12 +409,99 @@ describe("background status controller", () => {
     status.onStarted();
     assert.deepEqual(statuses.at(-1), {
       key: "subagents",
-      value: "subagents: 1 running (bg-1 builder)",
+      value: "subagents: 1 running: builder",
     });
 
     registry.complete(run.id, [], 2_000);
     status.onFinished();
     assert.deepEqual(statuses.at(-1), { key: "subagents", value: undefined });
+  });
+
+  it("includes the current activity in the footer from activityOf", (t) => {
+    const registry = new BackgroundRunRegistry();
+    const activities = new Map();
+    const { status } = makeController(t, registry, { hc: "herdr-test" }, {
+      activityOf: (runId) => activities.get(runId),
+    });
+    const { ctx, statuses } = makeContext();
+    status.captureContext(ctx);
+    const first = startRun(registry, { startedAt: 1, agents: ["builder"] });
+    const second = startRun(registry, { startedAt: 2, agents: ["reviewer"] });
+    activities.set(first.id, "bash: sleep 1");
+    activities.set(second.id, "read: src/a.ts");
+
+    status.onStarted();
+    assert.deepEqual(statuses.at(-1), {
+      key: "subagents",
+      value: "subagents: 2 running: reviewer (read: src/a.ts), builder (bash: sleep 1)",
+    });
+  });
+
+  it("throttles activity footer repaints to at most one per 250ms and uses the latest activity", (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const registry = new BackgroundRunRegistry();
+    let activity = "bash: one";
+    const { status } = makeController(t, registry, { hc: "herdr-test" }, {
+      activityOf: () => activity,
+    });
+    const { ctx, statuses } = makeContext();
+    status.captureContext(ctx);
+    const run = startRun(registry, { agents: ["builder"] });
+    status.onStarted();
+    assert.equal(statuses.at(-1).value, "subagents: 1 running: builder (bash: one)");
+    const afterStart = statuses.length;
+
+    activity = "bash: two";
+    status.onActivity();
+    assert.equal(statuses.length, afterStart, "an activity update within 250ms is deferred");
+    activity = "bash: three";
+    status.onActivity();
+    assert.equal(statuses.length, afterStart, "further updates while one is pending do not repaint");
+
+    t.mock.timers.tick(249);
+    assert.equal(statuses.length, afterStart);
+    activity = "bash: four";
+    t.mock.timers.tick(1);
+    assert.equal(statuses.length, afterStart + 1);
+    assert.equal(statuses.at(-1).value, "subagents: 1 running: builder (bash: four)");
+
+    activity = "bash: five";
+    status.onActivity();
+    assert.equal(statuses.length, afterStart + 1);
+    t.mock.timers.tick(250);
+    assert.equal(statuses.length, afterStart + 2);
+    assert.equal(statuses.at(-1).value, "subagents: 1 running: builder (bash: five)");
+
+    t.mock.timers.tick(250);
+    activity = "bash: six";
+    status.onActivity();
+    assert.equal(statuses.length, afterStart + 3, "an update at the 250ms boundary repaints immediately");
+    assert.equal(statuses.at(-1).value, "subagents: 1 running: builder (bash: six)");
+    assert.equal(registry.get(run.id).state, "running");
+  });
+
+  it("start and finish footer repaints are immediate even right after an activity update", (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const registry = new BackgroundRunRegistry();
+    let activity = "bash: one";
+    const { status } = makeController(t, registry, { hc: "herdr-test" }, {
+      activityOf: () => activity,
+    });
+    const { ctx, statuses } = makeContext();
+    status.captureContext(ctx);
+    const run = startRun(registry);
+    status.onStarted();
+    const startCount = statuses.length;
+
+    activity = "bash: two";
+    status.onActivity();
+    assert.equal(statuses.length, startCount, "activity within the window is deferred");
+    registry.complete(run.id, [], 2_000);
+    status.onFinished();
+    assert.equal(statuses.length, startCount + 1, "a finish repaint must not wait for the throttle timer");
+    assert.equal(statuses.at(-1).value, "subagents: 1 done");
+    t.mock.timers.tick(250);
+    assert.equal(statuses.length, startCount + 1, "the cleared pending activity timer must not fire");
   });
 
   it("guards footer status updates when the context has no usable ui", (t) => {
