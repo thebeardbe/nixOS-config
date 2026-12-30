@@ -2,6 +2,19 @@
 
 Deferred work and things to revisit. Remove an item once it is resolved.
 
+## Drop the NVIDIA #1542 patch when nixpkgs ships a fixed driver
+
+`hosts/theConstruct/system/gpu.nix` pins a custom `mkDriver` for 620.85.02 with
+`patchesOpen = [ ./nvidia-620.85.02-1542.patch ]` on the open modules. The 620.x
+kernel module unlinks a live `DevMemoryTable` node after a failed DMA mapping
+insert; under VRAM pressure that deadlocks the RM lock and freezes the machine
+(NVIDIA/open-gpu-kernel-modules#1540, PR #1542; evidence in the agent-notes
+`gaming/nvidia-620-vram-freeze.md` note).
+
+Drop the override once `nvidiaPackages.production` (or `stable`) ships a driver
+with the fix: set `package` back to `config.boot.kernelPackages.nvidiaPackages.stable`
+and delete the patch file. Keep `open = true` unless there is a reason not to.
+
 ## Declare the sellars key path on foxyNix
 
 The sellars SSH entries live in the shared `home/home.nix` with `hostname`, `user`

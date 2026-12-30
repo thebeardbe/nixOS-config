@@ -443,11 +443,11 @@ Systemd user timer that checks battery level every 2 minutes:
 - Packet Quick Share firewall ports: 9300/tcp, 27000-27009 tcp+udp, 5353/5355 udp
 
 **`gpu.nix`:** NVIDIA config
-- `nvidia` video driver (proprietary, not open)
+- `nvidia` video driver with the open kernel modules (`hardware.nvidia.open = true`)
+- Custom `mkDriver` on 620.85.02 with `patchesOpen = [ ./nvidia-620.85.02-1542.patch ]`: the 620.x DMA-mapping failure path corrupts `DevMemoryTable` at full VRAM and freezes the machine (NVIDIA/open-gpu-kernel-modules#1540, fix PR #1542). Drop when nixpkgs ships the fix; see NOTES.md
 - Modesetting enabled
 - `nvidia_drm.modeset=1` kernel param
 - 32-bit graphics enabled (for Steam/Proton)
-- Stable driver package
 - `nvidia-vaapi-driver` for hardware video decode in Steam/Chromium
 - `powerManagement.enable = true`: installs `nvidia-suspend` / `nvidia-resume` / `nvidia-hibernate` and sets `NVreg_PreserveVideoMemoryAllocations=1`. Required on this machine, otherwise the driver throws `NVRM: Xid 13` graphics exceptions in clients on resume and hyprlock aborts while holding the lock. `finegrained` stays off; that is for laptop runtime power
 
