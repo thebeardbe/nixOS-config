@@ -1,21 +1,62 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isMutatingBash } from "./lib/bash-mutation.ts";
 
 /**
- * plan-gate: make the agent propose before it builds.
- *
- * On the first file-changing action of a session it stops and asks the human
- * to confirm that a plan was presented and approved. Once approved, the gate
- * stays open for the rest of the session.
- *
- * Config (environment):
- *   PI_PLAN_GATE=off   disable
- *
- * Non-interactive modes (no UI) are never gated, so scripts keep working.
+ * plan-gate: ask the human to confirm a plan before the first file change.
+ * Note/scratch writes, role sessions, and non-interactive runs are not gated.
+ * Set PI_PLAN_GATE=off to disable.
  */
 
 const OFF = ["off", "0", "false"].includes((process.env.PI_PLAN_GATE ?? "").toLowerCase());
+
+function inRoleSession(): boolean {
+  return (process.env.PI_AGENT_ROLE ?? "").trim() !== "";
+}
+
+function canonicalPath(absPath: string): string {
+  let current = absPath;
+  const missing: string[] = [];
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return missing.length ? join(real, ...missing.reverse()) : real;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        console.error(`[plan-gate] realpath failed for ${current}: ${String(err)}`);
+        return absPath;
+      }
+      const parent = dirname(current);
+      if (parent === current) return absPath;
+      missing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function isInside(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function isNotePath(rawPath: string, cwd: string): boolean {
+  if (!rawPath) return false;
+  const expanded =
+    rawPath === "~" ? homedir() : rawPath.startsWith("~/") ? join(homedir(), rawPath.slice(2)) : rawPath;
+  const absolute = isAbsolute(expanded) ? resolve(expanded) : resolve(cwd, expanded);
+  const target = canonicalPath(absolute);
+  const roots = [
+    resolve(cwd, ".pi", "notes"),
+    resolve(cwd, ".scratch"),
+    resolve(homedir(), "Documents", "agent-notes"),
+    "/tmp",
+  ].map(canonicalPath);
+  return roots.some((root) => isInside(root, target));
+}
 
 function actionLabel(event: { toolName: string; input: Record<string, unknown> }): string {
   if (event.toolName === "edit" || event.toolName === "write") {
@@ -37,12 +78,13 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_call", async (event, ctx) => {
-    if (OFF || approved) return;
+    if (inRoleSession() || OFF || approved) return;
     if (!ctx.hasUI) return; // never break non-interactive runs
 
     let mutating = false;
     if (isToolCallEventType("edit", event) || isToolCallEventType("write", event)) {
-      mutating = true;
+      const target = String(event.input.path ?? "");
+      mutating = !isNotePath(target, ctx.cwd || process.cwd());
     } else if (isToolCallEventType("bash", event)) {
       mutating = isMutatingBash(String(event.input.command ?? ""));
     }
