@@ -183,9 +183,8 @@ export async function handleWatchSubcommand(
 				},
 				handleInput(data: string): void {
 					const matches = (action: string): boolean => {
-						const matcher = (keybindings as unknown as { matches?: (d: string, a: string) => boolean })
-							?.matches;
-						return typeof matcher === "function" ? matcher(data, action) : false;
+						if (typeof keybindings.matches !== "function") return false;
+						return keybindings.matches(data, action);
 					};
 					if (data === "q" || data === KEY_ESCAPE || matches("tui.select.cancel")) {
 						finish();

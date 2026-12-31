@@ -93,7 +93,37 @@ function makeNonTuiCtx(mode) {
   return { ctx, notifications, customCalls: () => customCalls };
 }
 
-function openOverlay({ registry, progress, requestedRunId, rows = 24 }) {
+// Mirrors pi-tui's KeybindingsManager: matches() is a prototype method that
+// reads this.keysById and therefore throws if detached from its receiver.
+class PrototypeKeybindings {
+  constructor(bindings) {
+    this.keysById = new Map(Object.entries(bindings));
+    this.calls = [];
+  }
+  matches(data, action) {
+    if (this === undefined || this === null) {
+      throw new TypeError("keybindings.matches called without its receiver");
+    }
+    this.calls.push({ thisArg: this, data, action });
+    return (this.keysById.get(action) ?? []).includes(data);
+  }
+}
+
+function makeObjectMethodKeybindings(bindings) {
+  return {
+    keysById: new Map(Object.entries(bindings)),
+    calls: [],
+    matches(data, action) {
+      if (this === undefined || this === null) {
+        throw new TypeError("keybindings.matches called without its receiver");
+      }
+      this.calls.push({ thisArg: this, data, action });
+      return (this.keysById.get(action) ?? []).includes(data);
+    },
+  };
+}
+
+function openOverlay({ registry, progress, requestedRunId, rows = 24, keybindings }) {
   const notifications = [];
   const customOptions = [];
   let factory;
@@ -125,13 +155,13 @@ function openOverlay({ registry, progress, requestedRunId, rows = 24 }) {
       return `[${style}]${text}`;
     },
   };
-  const keybindings = { matches: () => false };
+  const resolvedKeybindings = keybindings ?? { matches: () => false };
 
   const promise = handleWatchSubcommand(requestedRunId, ctx, registry, progress);
   assert.equal(typeof factory, "function", "expected ctx.ui.custom to be called synchronously");
   let doneCalls = 0;
   let doneValue = "unset";
-  const component = factory(tui, theme, keybindings, (value) => {
+  const component = factory(tui, theme, resolvedKeybindings, (value) => {
     doneCalls += 1;
     doneValue = value;
     resolveDone(value);
@@ -435,5 +465,232 @@ describe("handleWatchSubcommand TUI overlay", () => {
     assert.equal(overlay.doneCalls(), 1);
     assert.equal(overlay.doneValue(), undefined);
     assert.equal(progress.listenerCount(run.id), 0);
+  });
+
+  it("regression: invokes a prototype matches method with the keybindings object as this", async () => {
+    const registry = new BackgroundRunRegistry();
+    const first = startRun(registry, { startedAt: 100 });
+    const second = startRun(registry, { startedAt: 200 });
+    const progress = makeProgress();
+    const keybindings = new PrototypeKeybindings({ "tui.select.cancel": ["c"] });
+    const overlay = openOverlay({
+      registry,
+      progress,
+      requestedRunId: second.id,
+      keybindings,
+    });
+
+    assert.doesNotThrow(
+      () => overlay.component.handleInput("c"),
+      "matches must not be detached from the keybindings object",
+    );
+    await overlay.promise;
+
+    assert.equal(overlay.doneCalls(), 1);
+    assert.equal(overlay.doneValue(), undefined);
+    assert.equal(progress.listenerCount(second.id), 0);
+    assert.equal(progress.listenerCount(first.id), 0);
+    assert.equal(keybindings.calls.length, 1);
+    assert.deepEqual(
+      keybindings.calls.map(({ data, action }) => ({ data, action })),
+      [{ data: "c", action: "tui.select.cancel" }],
+    );
+    assert.equal(keybindings.calls[0].thisArg, keybindings);
+  });
+
+  it("closes on q and escape without needing keybinding matches", async () => {
+    for (const key of ["q", "\x1b"]) {
+      const registry = new BackgroundRunRegistry();
+      const run = startRun(registry, { startedAt: Date.now() });
+      const progress = makeProgress();
+      const keybindings = new PrototypeKeybindings({ "tui.select.cancel": ["c"] });
+      const overlay = openOverlay({
+        registry,
+        progress,
+        requestedRunId: run.id,
+        keybindings,
+      });
+
+      assert.doesNotThrow(() => overlay.component.handleInput(key));
+      await overlay.promise;
+      assert.equal(overlay.doneCalls(), 1);
+      assert.equal(overlay.doneValue(), undefined);
+      assert.equal(progress.listenerCount(run.id), 0);
+      assert.deepEqual(keybindings.calls, [], `${JSON.stringify(key)} short-circuits`);
+    }
+  });
+
+  it("regression: cursor actions match on an object-method keybindings and cycle runs", async () => {
+    const registry = new BackgroundRunRegistry();
+    const first = startRun(registry, { startedAt: 100 });
+    const second = startRun(registry, { startedAt: 200 });
+    const progress = makeProgress();
+    const keybindings = makeObjectMethodKeybindings({
+      "tui.editor.cursorRight": ["r"],
+      "tui.editor.cursorLeft": ["l"],
+    });
+    const overlay = openOverlay({
+      registry,
+      progress,
+      requestedRunId: second.id,
+      keybindings,
+    });
+    const headerId = () => overlay.component.render(100)[0].match(/^\[accent\](bg-\d+)/)[1];
+    assert.equal(headerId(), second.id);
+
+    assert.doesNotThrow(() => overlay.component.handleInput("r"));
+    assert.equal(headerId(), first.id);
+    assert.doesNotThrow(() => overlay.component.handleInput("l"));
+    assert.equal(headerId(), second.id);
+
+    assert.ok(
+      keybindings.calls.some(
+        (call) => call.data === "r" && call.action === "tui.editor.cursorRight",
+      ),
+    );
+    assert.ok(
+      keybindings.calls.some(
+        (call) => call.data === "l" && call.action === "tui.editor.cursorLeft",
+      ),
+    );
+    assert.equal(
+      keybindings.calls.every((call) => call.thisArg === keybindings),
+      true,
+      "every matches() call must receive the keybindings object as this",
+    );
+
+    overlay.component.handleInput("q");
+    await overlay.promise;
+    assert.equal(overlay.doneCalls(), 1);
+  });
+
+  it("regression: page and line actions match on an object-method keybindings and scroll the transcript", async () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startRun(registry, { startedAt: Date.now() });
+    const entries = Array.from({ length: 40 }, (_, index) => ({
+      kind: "assistant",
+      text: `entry-${String(index).padStart(2, "0")}`,
+    }));
+    const progress = makeProgress({
+      [run.id]: { currentActivity: undefined, entries },
+    });
+    const keybindings = makeObjectMethodKeybindings({
+      "tui.select.pageUp": ["u"],
+      "tui.select.pageDown": ["d"],
+      "tui.select.up": ["k"],
+      "tui.select.down": ["j"],
+    });
+    const overlay = openOverlay({
+      registry,
+      progress,
+      requestedRunId: run.id,
+      rows: 24,
+      keybindings,
+    });
+    const visible = () => overlay.component.render(100);
+    const has = (text) => visible().includes(text);
+
+    // 20 entry rows fit below the header; scroll 0 shows the newest 20.
+    assert.equal(has("entry-20"), true);
+    assert.equal(has("entry-39"), true);
+    assert.equal(has("entry-19"), false);
+
+    // pageDown at scroll 0 clamps without moving.
+    assert.doesNotThrow(() => overlay.component.handleInput("d"));
+    assert.equal(has("entry-20"), true);
+    assert.equal(has("entry-39"), true);
+
+    // pageUp jumps back a page, then clamps at the top of the transcript.
+    assert.doesNotThrow(() => overlay.component.handleInput("u"));
+    assert.equal(has("entry-10"), true);
+    assert.equal(has("entry-29"), true);
+    assert.equal(has("entry-39"), false);
+
+    assert.doesNotThrow(() => overlay.component.handleInput("u"));
+    assert.equal(has("entry-00"), true);
+    assert.equal(has("entry-19"), true);
+    assert.equal(has("entry-20"), false);
+
+    assert.doesNotThrow(() => overlay.component.handleInput("u"));
+    assert.equal(has("entry-00"), true);
+    assert.equal(has("entry-19"), true);
+
+    // pageDown moves back a page, up/down move one line each.
+    assert.doesNotThrow(() => overlay.component.handleInput("d"));
+    assert.equal(has("entry-10"), true);
+    assert.equal(has("entry-29"), true);
+
+    assert.doesNotThrow(() => overlay.component.handleInput("k"));
+    assert.equal(has("entry-09"), true);
+    assert.equal(has("entry-28"), true);
+    assert.equal(has("entry-29"), false);
+
+    assert.doesNotThrow(() => overlay.component.handleInput("j"));
+    assert.equal(has("entry-10"), true);
+    assert.equal(has("entry-29"), true);
+
+    for (const [data, action] of [
+      ["u", "tui.select.pageUp"],
+      ["d", "tui.select.pageDown"],
+      ["k", "tui.select.up"],
+      ["j", "tui.select.down"],
+    ]) {
+      assert.ok(
+        keybindings.calls.some((call) => call.data === data && call.action === action),
+        `expected matches(${JSON.stringify(data)}, ${JSON.stringify(action)})`,
+      );
+    }
+    assert.equal(
+      keybindings.calls.every((call) => call.thisArg === keybindings),
+      true,
+      "every matches() call must receive the keybindings object as this",
+    );
+
+    overlay.component.handleInput("q");
+    await overlay.promise;
+    assert.equal(overlay.doneCalls(), 1);
+  });
+
+  it("leaves the overlay open when keybindings.matches rejects every action", async () => {
+    const registry = new BackgroundRunRegistry();
+    const run = startRun(registry, { startedAt: 100 });
+    const progress = makeProgress();
+    const keybindings = new PrototypeKeybindings({ "tui.select.cancel": ["c"] });
+    const overlay = openOverlay({
+      registry,
+      progress,
+      requestedRunId: run.id,
+      keybindings,
+    });
+
+    assert.doesNotThrow(() => overlay.component.handleInput("z"));
+    assert.equal(overlay.doneCalls(), 0);
+    assert.ok(keybindings.calls.length > 0);
+    assert.equal(keybindings.calls.every((call) => call.data === "z"), true);
+    assert.equal(keybindings.calls.every((call) => call.thisArg === keybindings), true);
+
+    overlay.component.handleInput("q");
+    await overlay.promise;
+    assert.equal(overlay.doneCalls(), 1);
+  });
+
+  it("treats a non-function keybindings.matches as no match without throwing", async () => {
+    for (const keybindings of [{}, { matches: null }, { matches: "nope" }]) {
+      const registry = new BackgroundRunRegistry();
+      const run = startRun(registry, { startedAt: Date.now() });
+      const progress = makeProgress();
+      const overlay = openOverlay({
+        registry,
+        progress,
+        requestedRunId: run.id,
+        keybindings,
+      });
+
+      assert.doesNotThrow(() => overlay.component.handleInput("z"));
+      assert.equal(overlay.doneCalls(), 0);
+      overlay.component.handleInput("q");
+      await overlay.promise;
+      assert.equal(overlay.doneCalls(), 1);
+    }
   });
 });
