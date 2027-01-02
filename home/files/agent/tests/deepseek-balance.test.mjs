@@ -24,6 +24,7 @@ const {
   formatCurrencyAmount,
   peakStatus,
   formatPeakFooter,
+  formatCountdown,
   formatFooter,
   formatCommandReport,
   buildFooterText,
@@ -66,6 +67,25 @@ function utcTime(date) {
 
 function localTime(date) {
   return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+function localDate(date) {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+const UTC_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+function utcDate(date) {
+  return `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())}`;
+}
+
+function expectedNextChange(date, nextDate) {
+  const remaining = Math.max(0, nextDate.getTime() - date.getTime());
+  const totalMinutes = Math.ceil(remaining / 60000);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  const countdown = `${pad2(hours)}:${pad2(minutes)}`;
+  return `Next change: in ${countdown} (${UTC_WEEKDAYS[nextDate.getUTCDay()]} ${utcDate(nextDate)} ${utcTime(nextDate)} UTC = ${localDate(nextDate)} ${localTime(nextDate)} local)`;
 }
 
 describe("parseBalanceResponse", () => {
@@ -384,36 +404,35 @@ describe("peak status windows and calendar rules", () => {
 });
 
 describe("peak footer indicator and footer text builder", () => {
-  it("builds balance breakdowns per currency, joining multiple currencies", () => {
+  it("shows only total credit per currency and joins multiple currencies with comma", () => {
     const date = at("2026-03-11T02:00:00Z");
-    assert.equal(
-      formatFooter(
-        {
-          ok: true,
-          isAvailable: true,
-          balances: [{ currency: "CNY", total: 10, granted: 2, toppedUp: 8 }],
-        },
-        date,
-      ),
-      "deepseek ¥10.00 (granted ¥2.00 + topped up ¥8.00) | peak (2x, until 04:00 UTC)",
+    const single = formatFooter(
+      {
+        ok: true,
+        isAvailable: true,
+        balances: [{ currency: "CNY", total: 10, granted: 2, toppedUp: 8 }],
+      },
+      date,
     );
-    assert.equal(
-      formatFooter(
-        {
-          ok: true,
-          isAvailable: true,
-          balances: [
-            { currency: "USD", total: 5.5, granted: 1.25, toppedUp: 4.25 },
-            { currency: "CNY", total: 10, granted: 2, toppedUp: 8 },
-          ],
-        },
-        date,
-      ),
-      "deepseek $5.50 (granted $1.25 + topped up $4.25) | ¥10.00 (granted ¥2.00 + topped up ¥8.00) | peak (2x, until 04:00 UTC)",
+    assert.equal(single, "deepseek ¥10.00 | peak (ends in 02:00)");
+    assert.ok(!/granted|topped up/i.test(single));
+
+    const multi = formatFooter(
+      {
+        ok: true,
+        isAvailable: true,
+        balances: [
+          { currency: "USD", total: 5.5, granted: 1.25, toppedUp: 4.25 },
+          { currency: "CNY", total: 10, granted: 2, toppedUp: 8 },
+        ],
+      },
+      date,
     );
+    assert.equal(multi, "deepseek $5.50, ¥10.00 | peak (ends in 02:00)");
+    assert.ok(!/granted|topped up/i.test(multi));
   });
 
-  it("uses unavailable wording for is_available false", () => {
+  it("uses unavailable wording for is_available false without a credit split", () => {
     const date = at("2026-03-11T02:00:00Z");
     const footer = formatFooter(
       {
@@ -423,82 +442,119 @@ describe("peak footer indicator and footer text builder", () => {
       },
       date,
     );
+    assert.equal(footer, "deepseek ¥0.00 (unavailable) | peak (ends in 02:00)");
+    assert.ok(!/granted|topped up/i.test(footer));
+  });
+
+  it("formats multi-currency unavailable totals", () => {
+    const date = at("2026-03-14T02:00:00Z");
     assert.equal(
-      footer,
-      "deepseek ¥0.00 (unavailable, granted ¥2.00 + topped up ¥8.00) | peak (2x, until 04:00 UTC)",
+      formatFooter(
+        {
+          ok: true,
+          isAvailable: false,
+          balances: [
+            { currency: "USD", total: 5.5, granted: 1, toppedUp: 4.5 },
+            { currency: "CNY", total: 10, granted: 2, toppedUp: 8 },
+          ],
+        },
+        date,
+      ),
+      "deepseek $0.00 (unavailable), ¥0.00 (unavailable) | off-peak (ends in 47:00)",
     );
   });
 
   it("renders empty-balance footers", () => {
     const date = at("2026-03-11T02:00:00Z");
-    assert.match(
+    assert.equal(
       formatFooter({ ok: true, isAvailable: true, balances: [] }, date),
-      /^deepseek no balance info \| /,
+      "deepseek no balance info | peak (ends in 02:00)",
     );
-    assert.match(
+    assert.equal(
       formatFooter({ ok: true, isAvailable: false, balances: [] }, date),
-      /^deepseek unavailable \| /,
+      "deepseek unavailable | peak (ends in 02:00)",
     );
   });
 
-  it("renders error wording for HTTP 401 and timeout", () => {
+  it("renders error wording for HTTP 401, timeout and empty reasons", () => {
     const date = at("2026-03-11T02:00:00Z");
     assert.equal(
       formatFooter({ ok: false, reason: "HTTP 401" }, date),
-      "deepseek balance: unavailable (HTTP 401) | peak (2x, until 04:00 UTC)",
+      "deepseek balance: unavailable (HTTP 401) | peak (ends in 02:00)",
     );
     assert.equal(
       formatFooter({ ok: false, reason: "timeout" }, date),
-      "deepseek balance: unavailable (timeout) | peak (2x, until 04:00 UTC)",
+      "deepseek balance: unavailable (timeout) | peak (ends in 02:00)",
+    );
+    assert.equal(
+      formatFooter({ ok: false, reason: "" }, date),
+      "deepseek balance: unavailable (unknown error) | peak (ends in 02:00)",
     );
   });
 
   it("renders the no-key footer text", () => {
     const date = at("2026-03-11T02:00:00Z");
     const footer = formatFooter({ ok: false, reason: NO_API_KEY_REASON }, date);
-    assert.equal(footer, "deepseek: no API key | peak (2x, until 04:00 UTC)");
+    assert.equal(footer, "deepseek: no API key | peak (ends in 02:00)");
     assert.equal(NO_API_KEY_FOOTER, "deepseek: no API key");
   });
 
-  it("shows peak indicator with until time", () => {
+  it("formats countdowns with rounded-up minutes and total hours", () => {
+    assert.equal(formatCountdown(0), "00:00");
+    assert.equal(formatCountdown(-1), "00:00");
+    assert.equal(formatCountdown(Number.NaN), "00:00");
+    assert.equal(formatCountdown(Number.POSITIVE_INFINITY), "00:00");
+    assert.equal(formatCountdown(1), "00:01");
+    assert.equal(formatCountdown(59_999), "00:01");
+    assert.equal(formatCountdown(60_000), "00:01");
+    assert.equal(formatCountdown(60_001), "00:02");
+    assert.equal(formatCountdown(44 * 60_000), "00:44");
+    assert.equal(formatCountdown(44 * 3_600_000), "44:00");
+    assert.equal(formatCountdown(25 * 3_600_000), "25:00");
+  });
+
+  it("shows peak indicator with countdown", () => {
     const date = at("2026-03-11T02:00:00Z");
     assert.equal(
       formatPeakFooter(peakStatus(date), date),
-      " | peak (2x, until 04:00 UTC)",
+      " | peak (ends in 02:00)",
     );
   });
 
-  it("shows off-peak with next peak time and remaining minutes", () => {
+  it("shows off-peak with countdown", () => {
     const date = at("2026-03-11T04:30:00Z");
     const status = peakStatus(date);
     assert.equal(status.nextChange.toISOString(), "2026-03-11T06:00:00.000Z");
     assert.equal(
       formatPeakFooter(status, date),
-      " | off-peak (peak at 06:00 UTC, in 1h 30m)",
+      " | off-peak (ends in 01:30)",
     );
   });
 
-  it("shows under-a-minute wording when the next change is seconds away", () => {
+  it("rounds seconds to one minute and handles a zero countdown", () => {
     const date = at("2026-03-11T00:59:30Z");
     const status = peakStatus(date);
     assert.equal(status.nextChange.toISOString(), "2026-03-11T01:00:00.000Z");
     assert.equal(
       formatPeakFooter(status, date),
-      " | off-peak (peak at 01:00 UTC, in under a minute)",
+      " | off-peak (ends in 00:01)",
+    );
+    const atChange = { ...status, nextChange: new Date(date.getTime()) };
+    assert.equal(
+      formatPeakFooter(atChange, date),
+      " | off-peak (ends in 00:00)",
     );
   });
 
-  it("shows weekend and holiday off-peak wording", () => {
+  it("uses countdown wording for weekends and holidays without the reason", () => {
     const weekendDate = at("2026-03-14T02:00:00Z");
-    assert.equal(
-      formatPeakFooter(peakStatus(weekendDate), weekendDate),
-      " | off-peak (weekend)",
-    );
+    const weekendFooter = formatPeakFooter(peakStatus(weekendDate), weekendDate);
+    assert.equal(weekendFooter, " | off-peak (ends in 47:00)");
+    assert.ok(!/weekend|holiday/i.test(weekendFooter));
     const holidayDate = at("2026-01-01T02:00:00Z");
-    assert.equal(
-      formatPeakFooter(peakStatus(holidayDate), holidayDate),
-      " | off-peak (holiday)",
-    );
+    const holidayFooter = formatPeakFooter(peakStatus(holidayDate), holidayDate);
+    assert.equal(holidayFooter, " | off-peak (ends in 95:00)");
+    assert.ok(!/weekend|holiday/i.test(holidayFooter));
   });
 
   it("appends the unbundled-year note for years without holiday data", () => {
@@ -506,13 +562,13 @@ describe("peak footer indicator and footer text builder", () => {
     const footer = formatPeakFooter(peakStatus(date), date);
     assert.equal(
       footer,
-      " | peak (2x, until 04:00 UTC) [holidays 2025 not bundled]",
+      " | peak (ends in 02:00) [holidays 2025 not bundled]",
     );
   });
 
   it("appends a peak indicator in every footer state", () => {
     const date = at("2026-03-11T02:00:00Z");
-    const indicator = " | peak (2x, until 04:00 UTC)";
+    const indicator = " | peak (ends in 02:00)";
     const results = [
       { ok: false, reason: NO_API_KEY_REASON },
       { ok: false, reason: "HTTP 401" },
@@ -562,8 +618,12 @@ describe("command report builder", () => {
       "USD: total $5.00, granted $1.00, topped up $4.00",
       "",
       "Period: peak (2x rates)",
-      `Next change: 04:00 UTC (${localTime(next)} local)`,
+      `Next change: in 02:00 (Wed 2026-03-11 04:00 UTC = ${localDate(next)} ${localTime(next)} local)`,
     ]);
+    assert.equal(
+      lines[5],
+      expectedNextChange(date, next),
+    );
     const schedule = lines[6];
     assert.ok(schedule.startsWith("Schedule: "), `expected a Schedule line, got: ${schedule}`);
     assert.match(schedule, /01:00-04:00/);
@@ -618,9 +678,10 @@ describe("command report builder", () => {
     next.setUTCHours(6, 0, 0, 0);
     assert.ok(
       weekdayReport.includes(
-        `Next change: ${utcTime(next)} UTC (${localTime(next)} local)`,
+        `Next change: in 01:30 (Wed 2026-03-11 06:00 UTC = ${localDate(next)} ${localTime(next)} local)`,
       ),
     );
+    assert.ok(weekdayReport.includes(expectedNextChange(weekdayOff, next)));
 
     const weekend = at("2026-03-14T02:00:00Z");
     const weekendReport = formatCommandReport(
@@ -628,6 +689,12 @@ describe("command report builder", () => {
       weekend,
     );
     assert.ok(weekendReport.includes("Period: off-peak (0.5x rates, weekend)\n"));
+    const weekendNext = new Date("2026-03-16T01:00:00.000Z");
+    assert.ok(
+      weekendReport.includes(
+        `Next change: in 47:00 (Mon 2026-03-16 01:00 UTC = ${localDate(weekendNext)} ${localTime(weekendNext)} local)`,
+      ),
+    );
 
     const holiday = at("2026-01-01T02:00:00Z");
     const holidayReport = formatCommandReport(
@@ -635,6 +702,35 @@ describe("command report builder", () => {
       holiday,
     );
     assert.ok(holidayReport.includes("Period: off-peak (0.5x rates, holiday)\n"));
+    const holidayNext = new Date("2026-01-05T01:00:00.000Z");
+    assert.ok(
+      holidayReport.includes(
+        `Next change: in 95:00 (Mon 2026-01-05 01:00 UTC = ${localDate(holidayNext)} ${localTime(holidayNext)} local)`,
+      ),
+    );
+  });
+
+  it("keeps weekend and holiday reasons out of the footer while keeping them in Period", () => {
+    for (const date of [at("2026-03-14T02:00:00Z"), at("2026-01-01T02:00:00Z")]) {
+      const footer = formatFooter({ ok: true, isAvailable: true, balances: [] }, date);
+      const report = formatCommandReport({ ok: true, isAvailable: true, balances: [] }, date);
+      assert.ok(!/weekend|holiday/i.test(footer), footer);
+      assert.ok(/Period: off-peak \(0\.5x rates, (weekend|holiday)\)/.test(report), report);
+    }
+  });
+
+  it("keeps the granted and topped-up split in the report but not the footer", () => {
+    const date = at("2026-03-11T02:00:00Z");
+    const result = {
+      ok: true,
+      isAvailable: true,
+      balances: [{ currency: "CNY", total: 10, granted: 2, toppedUp: 8 }],
+    };
+    const footer = formatFooter(result, date);
+    const report = formatCommandReport(result, date);
+    assert.equal(footer, "deepseek ¥10.00 | peak (ends in 02:00)");
+    assert.ok(!/granted|topped up/i.test(footer));
+    assert.ok(report.includes("CNY: total ¥10.00, granted ¥2.00, topped up ¥8.00"));
   });
 
   it("lists bundled years and adds an unbundled-year holiday note", () => {
@@ -1104,8 +1200,9 @@ describe("extension wiring", () => {
     assert.deepEqual(t.keyLookups, ["deepseek"]);
     assert.equal(
       latestStatus(t.statuses),
-      "deepseek ¥10.00 (granted ¥2.00 + topped up ¥8.00) | peak (2x, until 04:00 UTC)",
+      "deepseek ¥10.00 | peak (ends in 02:00)",
     );
+    assert.ok(!/granted|topped up/i.test(latestStatus(t.statuses)));
     assert.equal(t.timers.active().length, 2);
   });
 
@@ -1127,6 +1224,10 @@ describe("extension wiring", () => {
     const t = setup();
     await t.pi.emit("session_start", {}, t.ctx);
     await waitFor(() => t.fetches.length === 1, "session_start fetch");
+    await waitFor(
+      () => typeof latestStatus(t.statuses) === "string",
+      "session_start footer",
+    );
 
     const openai = createCtx({ provider: "openai", apiKey: "sk-test-secret" });
     await t.pi.emit("model_select", { model: { provider: "openai" } }, openai.ctx);
@@ -1141,7 +1242,10 @@ describe("extension wiring", () => {
       () => typeof latestStatus(deepseek.statuses) === "string",
       "model_select footer",
     );
-    assert.match(latestStatus(deepseek.statuses), /^deepseek ¥10\.00 /);
+    assert.equal(
+      latestStatus(deepseek.statuses),
+      "deepseek ¥10.00 | peak (ends in 02:00)",
+    );
     assert.equal(t.timers.active().length, 2);
   });
 
@@ -1149,6 +1253,10 @@ describe("extension wiring", () => {
     const t = setup();
     await t.pi.emit("session_start", {}, t.ctx);
     await waitFor(() => t.fetches.length === 1, "initial fetch");
+    await waitFor(
+      () => typeof latestStatus(t.statuses) === "string",
+      "initial footer",
+    );
 
     t.advance(59_999);
     await t.pi.emit("agent_settled", {}, t.ctx);
@@ -1164,6 +1272,10 @@ describe("extension wiring", () => {
     const t = setup();
     await t.pi.emit("session_start", {}, t.ctx);
     await waitFor(() => t.fetches.length === 1, "initial fetch");
+    await waitFor(
+      () => typeof latestStatus(t.statuses) === "string",
+      "initial footer",
+    );
 
     const openai = createCtx({ provider: "openai", apiKey: "sk-test-secret" });
     await t.pi.emit("model_select", { model: { provider: "openai" } }, openai.ctx);
@@ -1181,7 +1293,7 @@ describe("extension wiring", () => {
     );
     assert.equal(
       latestStatus(deepseek.statuses),
-      "deepseek ¥10.00 (granted ¥2.00 + topped up ¥8.00) | peak (2x, until 04:00 UTC)",
+      "deepseek ¥10.00 | peak (ends in 02:00)",
     );
     assert.equal(t.timers.active().length, 2);
 
@@ -1195,6 +1307,10 @@ describe("extension wiring", () => {
     const t = setup({ env: { DEEPSEEK_BALANCE_INTERVAL_MS: "120000" } });
     await t.pi.emit("session_start", {}, t.ctx);
     await waitFor(() => t.fetches.length === 1, "initial fetch");
+    await waitFor(
+      () => typeof latestStatus(t.statuses) === "string",
+      "initial footer",
+    );
 
     const balanceTimer = t.timers.byMs(120000);
     const peakTimer = t.timers.byMs(PEAK_TICK_MS);
@@ -1221,7 +1337,7 @@ describe("extension wiring", () => {
     await waitFor(() => t.fetches.length === 1, "initial fetch");
     assert.equal(
       latestStatus(t.statuses),
-      "deepseek ¥10.00 (granted ¥2.00 + topped up ¥8.00) | peak (2x, until 04:00 UTC)",
+      "deepseek ¥10.00 | peak (ends in 00:01)",
     );
 
     const peakTimer = t.timers.byMs(PEAK_TICK_MS);
@@ -1233,7 +1349,114 @@ describe("extension wiring", () => {
     assert.equal(t.fetches.length, 1, "peak ticker must not fetch");
     assert.equal(
       latestStatus(t.statuses),
-      "deepseek ¥10.00 (granted ¥2.00 + topped up ¥8.00) | off-peak (peak at 06:00 UTC, in 2h)",
+      "deepseek ¥10.00 | off-peak (ends in 02:00)",
+    );
+  });
+
+  it("reuses cached footer text for same-minute ticks and refreshes on minute rollover", async () => {
+    const t = setup({ startMs: Date.parse("2026-03-11T03:58:10Z") });
+    await t.pi.emit("session_start", {}, t.ctx);
+    await waitFor(() => t.fetches.length === 1, "initial fetch");
+    await waitFor(
+      () => typeof latestStatus(t.statuses) === "string",
+      "initial footer",
+    );
+    assert.equal(
+      latestStatus(t.statuses),
+      "deepseek ¥10.00 | peak (ends in 00:02)",
+    );
+
+    const peakTimer = t.timers.byMs(PEAK_TICK_MS);
+    assert.ok(peakTimer, "expected peak ticker");
+    const statusesBefore = t.statuses.length;
+    t.advance(40_000); // 03:58:50Z, still the same minute
+    peakTimer.fn();
+    await flushAsync();
+    assert.equal(t.fetches.length, 1, "same-minute tick must not fetch");
+    assert.equal(t.statuses.length, statusesBefore + 1, "tick should repaint");
+    assert.equal(
+      latestStatus(t.statuses),
+      "deepseek ¥10.00 | peak (ends in 00:02)",
+    );
+
+    t.advance(10_000); // 03:59:00Z, crosses the minute boundary
+    peakTimer.fn();
+    await flushAsync();
+    assert.equal(t.fetches.length, 1, "minute rollover must not fetch");
+    assert.equal(
+      latestStatus(t.statuses),
+      "deepseek ¥10.00 | peak (ends in 00:01)",
+    );
+  });
+
+  it("refreshes cached footer text when a same-minute fetch returns a new balance", async () => {
+    let total = 10;
+    const t = setup({
+      startMs: Date.parse("2026-03-11T02:00:10Z"),
+      fetchBalance: async () => ({
+        ok: true,
+        isAvailable: true,
+        balances: [{ currency: "CNY", total, granted: 0, toppedUp: total }],
+      }),
+    });
+    await t.pi.emit("session_start", {}, t.ctx);
+    await waitFor(() => t.fetches.length === 1, "initial fetch");
+    await waitFor(
+      () => typeof latestStatus(t.statuses) === "string",
+      "initial footer",
+    );
+    assert.equal(
+      latestStatus(t.statuses),
+      "deepseek ¥10.00 | peak (ends in 02:00)",
+    );
+
+    total = 42.5;
+    t.advance(5_000); // 02:00:15Z, still the same minute
+    const balanceTimer = t.timers.byMs(DEFAULT_INTERVAL_MS);
+    assert.ok(balanceTimer, "expected balance interval timer");
+    balanceTimer.fn();
+    await waitFor(() => t.fetches.length === 2, "same-minute refresh fetch");
+    await waitFor(
+      () => latestStatus(t.statuses) === "deepseek ¥42.50 | peak (ends in 02:00)",
+      "refreshed footer",
+    );
+    assert.equal(
+      latestStatus(t.statuses),
+      "deepseek ¥42.50 | peak (ends in 02:00)",
+    );
+  });
+
+  it("session_start resets inFlight so an immediate refresh starts while a fetch is pending", async () => {
+    const resolvers = [];
+    const t = setup({
+      startMs: Date.parse("2026-03-11T02:00:10Z"),
+      fetchBalance: async () =>
+        await new Promise((resolve) => {
+          resolvers.push(resolve);
+        }),
+    });
+
+    await t.pi.emit("session_start", {}, t.ctx);
+    await waitFor(() => t.fetches.length === 1, "first fetch");
+    assert.equal(resolvers.length, 1, "first fetch should remain pending");
+
+    await t.pi.emit("session_start", {}, t.ctx);
+    await waitFor(() => t.fetches.length === 2, "second immediate fetch");
+    assert.equal(resolvers.length, 2, "second fetch should start before the first settles");
+
+    resolvers[0]({
+      ok: true,
+      isAvailable: true,
+      balances: [{ currency: "CNY", total: 10, granted: 0, toppedUp: 10 }],
+    });
+    resolvers[1]({
+      ok: true,
+      isAvailable: true,
+      balances: [{ currency: "CNY", total: 20, granted: 0, toppedUp: 20 }],
+    });
+    await waitFor(
+      () => latestStatus(t.statuses) === "deepseek ¥20.00 | peak (ends in 02:00)",
+      "footer after both fetches settle",
     );
   });
 
@@ -1250,7 +1473,14 @@ describe("extension wiring", () => {
     assert.match(notification.message, /^DeepSeek balance: available\n/);
     assert.ok(notification.message.includes("CNY: total ¥10.00, granted ¥2.00, topped up ¥8.00"));
     assert.ok(notification.message.includes("Period: peak (2x rates)"));
+    const next = new Date("2026-03-11T04:00:00.000Z");
+    assert.ok(
+      notification.message.includes(
+        `Next change: in 02:00 (Wed 2026-03-11 04:00 UTC = ${localDate(next)} ${localTime(next)} local)`,
+      ),
+    );
     assert.ok(notification.message.includes("Bundled holiday years: 2026, 2027"));
+    assert.ok(!/granted|topped up/i.test(latestStatus(t.statuses)));
   });
 
   it("/balance works from a non-deepseek provider without setting the footer", async () => {
@@ -1280,7 +1510,7 @@ describe("extension wiring", () => {
     assert.equal(t.fetches.length, 0);
     assert.match(
       latestStatus(t.statuses),
-      /^deepseek: no API key \| peak \(2x, until 04:00 UTC\)$/,
+      /^deepseek: no API key \| peak \(ends in 02:00\)$/,
     );
     assert.ok(t.logs.some((line) => line.includes("deepseek: no API key")));
 
@@ -1307,7 +1537,7 @@ describe("extension wiring", () => {
     );
     assert.equal(
       latestStatus(t1.statuses),
-      "deepseek balance: unavailable (network error) | peak (2x, until 04:00 UTC)",
+      "deepseek balance: unavailable (network error) | peak (ends in 02:00)",
     );
     assert.ok(t1.logs.some((line) => line.includes("unavailable (network error)")));
 
@@ -1325,7 +1555,7 @@ describe("extension wiring", () => {
     );
     assert.equal(
       latestStatus(t2.statuses),
-      "deepseek balance: unavailable (HTTP 401) | peak (2x, until 04:00 UTC)",
+      "deepseek balance: unavailable (HTTP 401) | peak (ends in 02:00)",
     );
     assert.equal(t2.fetches.length, 1);
     assert.equal(t2.fetches[0].url, "https://api.deepseek.com/user/balance");
@@ -1344,7 +1574,7 @@ describe("extension wiring", () => {
     );
     assert.equal(
       latestStatus(t.statuses),
-      "deepseek balance: unavailable (API key lookup failed) | peak (2x, until 04:00 UTC)",
+      "deepseek balance: unavailable (API key lookup failed) | peak (ends in 02:00)",
     );
     assert.equal(t.fetches.length, 0);
   });

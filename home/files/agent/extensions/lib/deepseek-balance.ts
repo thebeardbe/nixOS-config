@@ -84,10 +84,7 @@ export function formatCurrencyAmount(currency: string, amount: number | string):
 
 function formatEntry(entry: BalanceEntry, isAvailable: boolean): string {
   const total = formatCurrencyAmount(entry.currency, isAvailable ? entry.total : 0);
-  const granted = formatCurrencyAmount(entry.currency, entry.granted);
-  const toppedUp = formatCurrencyAmount(entry.currency, entry.toppedUp);
-  if (isAvailable) return `${total} (granted ${granted} + topped up ${toppedUp})`;
-  return `${total} (unavailable, granted ${granted} + topped up ${toppedUp})`;
+  return isAvailable ? total : `${total} (unavailable)`;
 }
 
 // Source: api-docs.deepseek.com Models & Pricing footnote 2; gov.cn State Council holiday notices.
@@ -190,6 +187,14 @@ export function peakStatus(date: Date): PeakStatus {
   return { ...current, nextChange, nextChangeIsPeak };
 }
 
+function formatUtcDate(date: Date): string {
+  return `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())}`;
+}
+
+function formatLocalDate(date: Date): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
 function formatUtcTime(date: Date): string {
   return `${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())}`;
 }
@@ -198,29 +203,25 @@ function formatLocalTime(date: Date): string {
   return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 }
 
-function formatCountdown(diffMs: number): string {
-  if (diffMs < MINUTE_MS) return "under a minute";
+export function formatCountdown(diffMs: number): string {
+  if (!Number.isFinite(diffMs) || diffMs <= 0) return "00:00";
   const totalMinutes = Math.ceil(diffMs / MINUTE_MS);
   const hours = Math.floor(totalMinutes / 60);
   const minutes = totalMinutes % 60;
-  if (hours > 0 && minutes > 0) return `${hours}h ${minutes}m`;
-  if (hours > 0) return `${hours}h`;
-  return `${minutes}m`;
+  return `${pad2(hours)}:${pad2(minutes)}`;
+}
+
+const UTC_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+
+function formatUtcWeekday(date: Date): string {
+  return UTC_WEEKDAYS[date.getUTCDay()];
 }
 
 export function formatPeakFooter(status: PeakStatus, date: Date = new Date()): string {
-  let indicator: string;
-  if (status.peak) {
-    indicator = `peak (2x, until ${formatUtcTime(status.nextChange)} UTC)`;
-  } else if (status.reason === "weekend") {
-    indicator = "off-peak (weekend)";
-  } else if (status.reason === "holiday") {
-    indicator = "off-peak (holiday)";
-  } else {
-    const when = formatUtcTime(status.nextChange);
-    const remaining = Math.max(0, status.nextChange.getTime() - date.getTime());
-    indicator = `off-peak (peak at ${when} UTC, in ${formatCountdown(remaining)})`;
-  }
+  const countdown = formatCountdown(
+    Math.max(0, status.nextChange.getTime() - date.getTime()),
+  );
+  const indicator = `${status.peak ? "peak" : "off-peak"} (ends in ${countdown})`;
   const year = beijingDateParts(date).year;
   const warning = status.holidayYearBundled ? "" : ` [holidays ${year} not bundled]`;
   return ` | ${indicator}${warning}`;
@@ -229,9 +230,10 @@ export function formatPeakFooter(status: PeakStatus, date: Date = new Date()): s
 function formatPeriodLines(status: PeakStatus, date: Date): string[] {
   const reason =
     status.reason === "weekend" || status.reason === "holiday" ? `, ${status.reason}` : "";
+  const remaining = Math.max(0, status.nextChange.getTime() - date.getTime());
   const lines = [
     `Period: ${status.peak ? "peak" : "off-peak"} (${status.peak ? "2x rates" : "0.5x rates"}${reason})`,
-    `Next change: ${formatUtcTime(status.nextChange)} UTC (${formatLocalTime(status.nextChange)} local)`,
+    `Next change: in ${formatCountdown(remaining)} (${formatUtcWeekday(status.nextChange)} ${formatUtcDate(status.nextChange)} ${formatUtcTime(status.nextChange)} UTC = ${formatLocalDate(status.nextChange)} ${formatLocalTime(status.nextChange)} local)`,
     "Schedule: peak 01:00-04:00 and 06:00-10:00 UTC on Beijing Mon-Fri, i.e. 09:00-12:00 and 14:00-18:00 Beijing; off-peak otherwise, weekends and Chinese public holidays.",
     `Bundled holiday years: ${BUNDLED_HOLIDAY_YEARS.join(", ")}`,
   ];
@@ -254,7 +256,7 @@ export function formatFooter(result: BalanceResult, date: Date = new Date()): st
   } else if (result.balances.length === 0) {
     base = result.isAvailable ? "deepseek no balance info" : "deepseek unavailable";
   } else {
-    base = `deepseek ${result.balances.map((entry) => formatEntry(entry, result.isAvailable)).join(" | ")}`;
+    base = `deepseek ${result.balances.map((entry) => formatEntry(entry, result.isAvailable)).join(", ")}`;
   }
   return `${base}${formatPeakFooter(peakStatus(date), date)}`;
 }

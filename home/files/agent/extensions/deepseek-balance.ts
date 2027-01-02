@@ -8,10 +8,21 @@ import {
   intervalMsFromEnv,
   isDeepseekProvider,
   isKillSwitchEnabled,
-  parseBalanceResponse,
   shouldThrottle,
   type BalanceResult,
 } from "./lib/deepseek-balance.ts";
+import {
+  fetchDeepseekBalance,
+  type BalanceFetcher,
+  type FetchBalanceOptions,
+  type FetchImpl,
+  type FetchResponseLike,
+} from "./lib/deepseek-fetch.ts";
+import type { FooterModules } from "./lib/deepseek-footer.ts";
+import { createFooterController } from "./lib/deepseek-footer-controller.ts";
+
+export { fetchDeepseekBalance };
+export type { BalanceFetcher, FetchBalanceOptions, FetchImpl, FetchResponseLike };
 
 /**
  * deepseek-balance: footer balance while a DeepSeek model is active, plus
@@ -19,24 +30,8 @@ import {
  * sets refresh interval (default 300000, min 30000).
  */
 
-const BALANCE_URL = "https://api.deepseek.com/user/balance";
-const FETCH_TIMEOUT_MS = 10_000;
-const STATUS_KEY = "deepseek-balance";
 const DEEPSEEK_PROVIDER = "deepseek";
-
-export interface FetchResponseLike {
-  ok?: boolean;
-  status?: number;
-  json(): Promise<unknown>;
-}
-
-export type FetchImpl = (url: string, init: RequestInit) => Promise<FetchResponseLike>;
-export type BalanceFetcher = (apiKey: string | undefined) => Promise<BalanceResult>;
-
-export interface FetchBalanceOptions {
-  fetchImpl?: FetchImpl;
-  timeoutMs?: number;
-}
+const FOOTER_CACHE_MINUTE_MS = 60_000;
 
 export interface DeepseekBalanceDeps {
   fetchBalance?: BalanceFetcher;
@@ -49,66 +44,8 @@ export interface DeepseekBalanceDeps {
   clearInterval?: (handle: unknown) => void;
   env?: Record<string, string | undefined>;
   log?: (message: string) => void;
-}
-
-function isTimeoutError(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const name = (err as { name?: unknown }).name;
-  return name === "TimeoutError" || name === "AbortError";
-}
-
-async function readBalanceResponse(response: FetchResponseLike): Promise<BalanceResult> {
-  const status = typeof response?.status === "number" ? response.status : undefined;
-  const ok =
-    typeof response?.ok === "boolean"
-      ? response.ok
-      : status !== undefined && status >= 200 && status < 300;
-  if (!ok) return { ok: false, reason: status !== undefined ? `HTTP ${status}` : "network error" };
-  let body: unknown;
-  try {
-    body = await response.json();
-  } catch {
-    return { ok: false, reason: "invalid JSON" };
-  }
-  return parseBalanceResponse(body);
-}
-
-export async function fetchDeepseekBalance(
-  apiKey: string | undefined,
-  options: FetchBalanceOptions = {},
-): Promise<BalanceResult> {
-  if (typeof apiKey !== "string" || !apiKey.trim()) {
-    return { ok: false, reason: NO_API_KEY_REASON };
-  }
-  const fetchImpl = options.fetchImpl ?? (globalThis.fetch as unknown as FetchImpl | undefined);
-  if (typeof fetchImpl !== "function") return { ok: false, reason: "network error" };
-  const timeoutMs = options.timeoutMs ?? FETCH_TIMEOUT_MS;
-  let timeoutId: ReturnType<typeof setTimeout> | undefined;
-  let signal: AbortSignal | undefined;
-  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
-    signal = AbortSignal.timeout(timeoutMs);
-  } else if (typeof AbortController === "function") {
-    const controller = new AbortController();
-    timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-    signal = controller.signal;
-  }
-  let response: FetchResponseLike;
-  try {
-    response = await fetchImpl(BALANCE_URL, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${apiKey}` },
-      signal,
-    });
-  } catch (err) {
-    return { ok: false, reason: isTimeoutError(err) ? "timeout" : "network error" };
-  } finally {
-    if (timeoutId !== undefined) clearTimeout(timeoutId);
-  }
-  try {
-    return await readBalanceResponse(response);
-  } catch {
-    return { ok: false, reason: "invalid response" };
-  }
+  footerModules?: FooterModules;
+  loadFooterModules?: () => Promise<FooterModules>;
 }
 
 function unrefTimer(handle: unknown): void {
@@ -165,12 +102,40 @@ export function createDeepseekBalanceExtension(
   let inFlight: Promise<BalanceResult | undefined> | undefined;
   let lastLoggedError: string | undefined;
   let shutDown = false;
+  let cachedFooterResult: BalanceResult | undefined;
+  let cachedFooterMinute: number | undefined;
+  let cachedFooterText: string | undefined;
 
-  function setFooter(ctx: ExtensionContext | undefined, text: string | undefined): void {
-    const ui = ctx?.ui as { setStatus?: (key: string, value: string | undefined) => void } | undefined;
-    if (!ui || typeof ui.setStatus !== "function") return;
-    ui.setStatus(STATUS_KEY, text);
+  function invalidateFooterCache(): void {
+    cachedFooterResult = undefined;
+    cachedFooterMinute = undefined;
+    cachedFooterText = undefined;
   }
+
+  function getCachedFooterText(atMs: number): string | undefined {
+    if (lastResult === undefined) return undefined;
+    const minute = Math.floor(atMs / FOOTER_CACHE_MINUTE_MS);
+    if (
+      cachedFooterResult === lastResult &&
+      cachedFooterMinute === minute &&
+      cachedFooterText !== undefined
+    ) {
+      return cachedFooterText;
+    }
+    const text = formatFooter(lastResult, new Date(atMs));
+    cachedFooterResult = lastResult;
+    cachedFooterMinute = minute;
+    cachedFooterText = text;
+    return text;
+  }
+
+  const footerController = createFooterController({
+    getCtx: () => latestCtx,
+    getBalanceText: () => getCachedFooterText(now()),
+    log,
+    footerModules: deps.footerModules,
+    loadFooterModules: deps.loadFooterModules,
+  });
 
   function stopInterval(): void {
     if (!intervalActive) return;
@@ -208,7 +173,7 @@ export function createDeepseekBalanceExtension(
       if (shutDown || !isDeepseekProvider(currentProvider)) return;
       const ctx = latestCtx;
       if (!ctx || lastResult === undefined) return;
-      setFooter(ctx, formatFooter(lastResult, new Date(now())));
+      footerController.updateBalanceDisplay(ctx);
     }, PEAK_TICK_MS);
     peakTickerHandle = handle;
     unrefTimer(handle);
@@ -258,7 +223,8 @@ export function createDeepseekBalanceExtension(
 
       if (!shutDown && isDeepseekProvider(currentProvider)) {
         lastResult = result;
-        setFooter(latestCtx ?? ctx, formatFooter(result, new Date(now())));
+        invalidateFooterCache();
+        footerController.updateBalanceDisplay(latestCtx ?? ctx);
       }
       logFailureOnce(result);
       return result;
@@ -276,22 +242,30 @@ export function createDeepseekBalanceExtension(
     }
   }
 
+  async function enterDeepseek(ctx: ExtensionContext): Promise<void> {
+    startInterval();
+    startPeakTicker();
+    const installed = await footerController.ensureCustomFooter(ctx);
+    if (!installed) footerController.updateBalanceDisplay(ctx);
+    void refresh(ctx, 0);
+  }
+
   pi.on("session_start", async (_event, ctx) => {
     latestCtx = ctx;
     shutDown = false;
+    inFlight = undefined;
     lastFetchAt = undefined;
     lastLoggedError = undefined;
     lastResult = undefined;
+    invalidateFooterCache();
     const provider = ctx.model?.provider;
     currentProvider = provider;
     if (isDeepseekProvider(provider)) {
-      startInterval();
-      startPeakTicker();
-      void refresh(ctx, 0);
+      await enterDeepseek(ctx);
     } else {
       stopInterval();
       stopPeakTicker();
-      setFooter(ctx, undefined);
+      footerController.restoreBuiltinFooter(ctx);
     }
   });
 
@@ -303,12 +277,14 @@ export function createDeepseekBalanceExtension(
     if (isDeepseekProvider(provider)) {
       startInterval();
       startPeakTicker();
+      await footerController.ensureCustomFooter(ctx);
       if (!wasDeepseek) void refresh(ctx, 0);
     } else {
       stopInterval();
       stopPeakTicker();
       lastResult = undefined;
-      setFooter(ctx, undefined);
+      invalidateFooterCache();
+      footerController.restoreBuiltinFooter(ctx);
     }
   });
 
@@ -324,23 +300,27 @@ export function createDeepseekBalanceExtension(
           stopInterval();
           stopPeakTicker();
           lastResult = undefined;
-          setFooter(ctx, undefined);
+          invalidateFooterCache();
+          footerController.restoreBuiltinFooter(ctx);
         }
         return;
       }
       startInterval();
       startPeakTicker();
+      await footerController.ensureCustomFooter(ctx);
     }
     if (!isDeepseekProvider(currentProvider)) return;
     void refresh(ctx, providerChanged ? 0 : DEFAULT_THROTTLE_MS);
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    latestCtx = ctx ?? latestCtx;
     shutDown = true;
     stopInterval();
     stopPeakTicker();
     lastResult = undefined;
-    setFooter(ctx ?? latestCtx, undefined);
+    invalidateFooterCache();
+    footerController.restoreBuiltinFooter(ctx ?? latestCtx);
   });
 
   pi.registerCommand("balance", {

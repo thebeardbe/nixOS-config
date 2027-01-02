@@ -31,24 +31,43 @@ Local extensions live in `extensions/` and are linked into `~/.pi/agent/extensio
 
 - `deepseek-balance.ts` - shows the DeepSeek API balance in the footer while a
   provider whose name starts with `deepseek` is active, and registers `/balance`
-  for an on-demand report from any provider. The footer reads
-  `deepseek ¥110.00 (granted ¥10.00 + topped up ¥100.00)` per currency, joined
-  by ` | ` for multiple currencies; when the account is unavailable it says
-  `unavailable`, and errors read `deepseek balance: unavailable (<reason>)` or
-  `deepseek: no API key`. `DEEPSEEK_BALANCE=off` (also `0` or `false`) disables
-  it; `DEEPSEEK_BALANCE_INTERVAL_MS` overrides the refresh interval (default
+  for an on-demand report from any provider. The footer reads the total balance
+  only, e.g. `deepseek ¥110.00`, with multiple currencies joined by `, `
+  (`deepseek $4.84, ¥110.00`); when the account is unavailable it says
+  `deepseek unavailable` or `deepseek $0.00 (unavailable)`, and errors read
+  `deepseek balance: unavailable (<reason>)` or `deepseek: no API key`.
+  `/balance` retains the per-currency breakdown, e.g.
+  `CNY: total ¥110.00, granted ¥10.00, topped up ¥100.00`.
+  `DEEPSEEK_BALANCE=off` (also `0` or `false`) disables it;
+  `DEEPSEEK_BALANCE_INTERVAL_MS` overrides the refresh interval (default
   `300000`, minimum `30000`).
 
-  The footer appends a DeepSeek peak/off-peak indicator, e.g.
-  ` | peak (2x, until 10:00 UTC)`, ` | off-peak (peak at 01:00 UTC, in 2h 15m)`,
-  ` | off-peak (weekend)` or ` | off-peak (holiday)`. Peak hours are
-  `01:00-04:00` and `06:00-10:00` UTC on Beijing Monday-Friday (`09:00-12:00`
-  and `14:00-18:00` Beijing dates), excluding Chinese public holidays; all
-  other times are off-peak at half the peak rate. `/balance` adds the current period,
-  multiplier, next change, schedule and bundled holiday years. A local 30s
-  ticker (unref'd, cleared on provider switch and shutdown) repaints the footer
-  at window boundaries without fetching the balance, which keeps its own
-  refresh interval.
+  The footer appends a DeepSeek peak/off-peak indicator with a live countdown,
+  showing only the current state and when it ends, e.g.
+  ` | peak (ends in 01:23)` or ` | off-peak (ends in 49:15)`, so the full line
+  looks like `deepseek $4.84 | off-peak (ends in 46:12)`. The countdown uses
+  total hours (`HH:MM`, hours may exceed 24) and minutes are rounded up. Peak
+  hours are `01:00-04:00` and `06:00-10:00` UTC on Beijing Monday-Friday
+  (`09:00-12:00` and `14:00-18:00` Beijing dates), excluding Chinese public
+  holidays; all other times are off-peak at half the peak rate. `/balance`
+  keeps the current period and multiplier (`peak (2x rates)` or
+  `off-peak (0.5x rates, weekend)`), the next change with a countdown and
+  absolute UTC/local time with full dates (e.g. `Next change: in 44:00 (Tue
+  2027-01-05 01:00 UTC = 2027-01-05 02:00 local)`), schedule and bundled holiday
+  years. A local 30s ticker (unref'd,
+  cleared on provider switch and shutdown) repaints the footer countdown and
+  window boundaries without fetching the balance, which keeps its own refresh
+  interval.
+
+  While a DeepSeek model is active in TUI mode, the extension replaces the
+  built-in footer with a wrapper around pi's own `FooterComponent` and splices
+  the balance into the stats/model line just before the right-aligned
+  provider/model block. The auto-compact indicator inside that line uses the
+  component default (`(auto)`) because pi does not expose the toggle to
+  extensions; other extensions' statuses (for example `subagents`) still render
+  on the status line underneath. In non-TUI modes, or if the custom footer
+  cannot be installed, the balance falls back to
+  `ctx.ui.setStatus("deepseek-balance", ...)`.
 
   Chinese public holiday ranges (inclusive Beijing dates) are bundled from the
   official State Council notices for 2026 (Jan 1-3, Feb 15-23, Apr 4-6,
