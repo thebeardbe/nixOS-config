@@ -3,13 +3,21 @@
  * JSONL log writer and per-run listeners used by the watch overlay and footer.
  */
 
+import { randomBytes } from "node:crypto";
 import type { BackgroundRun, BackgroundRunState } from "./background-registry.ts";
 import { createProgressTracker, type ProgressEvent, type ProgressTracker } from "./background-progress.ts";
 import { cleanupOldProgressLogs, createProgressLog, type ProgressLog } from "./background-progress-log.ts";
 
+const INSTANCE_RANDOM_BYTES = 3;
+
+export function createInstanceId(): string {
+	return `${process.pid.toString(36)}${randomBytes(INSTANCE_RANDOM_BYTES).toString("hex")}`;
+}
+
 export interface BackgroundProgressRuntimeOptions {
 	clock?: () => number;
 	maxEntries?: number;
+	instanceId?: string;
 }
 
 export interface BackgroundProgressRuntime {
@@ -27,6 +35,10 @@ export function createBackgroundProgressRuntime(
 	options: BackgroundProgressRuntimeOptions = {},
 ): BackgroundProgressRuntime {
 	const clock = options.clock ?? (() => Date.now());
+	if (!options.instanceId) {
+		throw new Error('createBackgroundProgressRuntime requires the "instanceId" option');
+	}
+	const instanceId = options.instanceId;
 	const trackers = new Map<string, ProgressTracker>();
 	const logs = new Map<string, ProgressLog>();
 	const listeners = new Map<string, Set<() => void>>();
@@ -44,6 +56,7 @@ export function createBackgroundProgressRuntime(
 			trackers.set(run.id, tracker);
 			const log = createProgressLog(
 				{
+					instanceId,
 					runId: run.id,
 					mode: run.mode,
 					agents: [...run.agents],

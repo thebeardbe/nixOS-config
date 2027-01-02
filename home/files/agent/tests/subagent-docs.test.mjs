@@ -131,14 +131,18 @@ describe("extensions/subagent/README.md", () => {
     }
   });
 
-  it("documents the progress log path, JSONL shape and 24h cleanup", () => {
+  it("documents the instance-scoped progress log path, JSONL shape and 24h cleanup", () => {
     const text = normalize(SUBAGENT_README);
-    assert.match(text, /\/tmp\/pi-subagents\/<runId>\.jsonl/);
-    assert.match(text, /`progressLogPath\(runId\)`/);
+    assert.match(text, /\/tmp\/pi-subagents\/<instanceId>-<runId>\.jsonl/);
+    assert.match(text, /`progressLogPath\(instanceId, runId\)`/);
+    assert.match(text, /one short instance id \(pid in base36 plus 3 random hex bytes/);
+    assert.match(text, /keeps concurrent sessions from sharing or reading each other's logs/);
+    assert.match(text, /first line is `{[^}]*"instanceId"[^}]*}`/);
     assert.match(text, /last 400 transcript entries/);
     assert.match(text, /cap at 200 characters/);
     assert.match(text, /first failure warns once and disables that run's log/);
-    assert.match(text, /older than 24 hours/);
+    assert.match(text, /`session_start` removes all `\*\.jsonl` logs older than 24 hours/);
+    assert.match(text, /including old `bg-N\.jsonl` files/);
   });
 
   it("documents footer activity, throttling and /subagents activity lines", () => {
@@ -166,7 +170,19 @@ describe("extensions/subagent/README.md", () => {
     assert.match(text, /enabled unless the value is `off`, `0` or `false`/i);
     assert.match(text, /hc server status --json/);
     assert.match(text, /cached per session/);
-    assert.match(text, /hc run --bg --json --rm --name sub-<runId>-<first agent> --cwd/);
+    assert.match(
+      text,
+      /hc run --bg --json --rm --name sub-<instanceId>-<runId>-<first agent> --cwd/,
+    );
+    assert.match(text, /mirror\.ts <instanceId> <runId>/);
+    assert.match(
+      text,
+      /truncates the agent first, then the instance, while keeping the run id suffix intact/,
+    );
+    assert.match(
+      text,
+      /two different run ids for the same instance and agent never produce the same mirror name/,
+    );
     assert.match(text, /no `--no-parent` is passed/);
     assert.match(text, /1-32 characters from `a-z 0-9 - _`/);
     assert.match(text, /capped at 32/);
@@ -174,6 +190,16 @@ describe("extensions/subagent/README.md", () => {
     assert.match(text, /OSC 7501 `working` with app `pi-subagent`/);
     assert.match(text, /waits a 2 second grace/);
     assert.match(text, /10 seconds/);
+  });
+
+  it("documents mirror instance/run validation and foreign-log refusal", () => {
+    const text = normalize(SUBAGENT_README);
+    assert.match(text, /validates both `instanceId` and `runId` against `\^\[A-Za-z0-9_-\]\+\$`/);
+    assert.match(
+      text,
+      /names a different run id or a different instance id, the mirror prints a clear message and exits non-zero instead of rendering a foreign log/,
+    );
+    assert.match(text, /legacy logs without an `instanceId` still parse and are checked by run id only/);
   });
 
   it("contains no em-dashes in the user-facing docs", () => {

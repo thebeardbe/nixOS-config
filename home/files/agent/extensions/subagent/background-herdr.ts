@@ -69,9 +69,11 @@ export interface CreateHerdrMirrorOptions {
 	mirrorScriptPath?: string;
 	statusTimeoutMs?: number;
 	launchTimeoutMs?: number;
+	instanceId?: string;
 }
 
 export interface HerdrMirrorArgsInput {
+	instanceId: string;
 	runId: string;
 	firstAgent: string;
 	cwd: string;
@@ -161,13 +163,22 @@ export function parseHerdrRunOutput(stdout: string): HerdrRunOutput | undefined 
 	return { address: record.address.trim(), ...(parent ? { parent } : {}) };
 }
 
-export function buildHerdrMirrorName(runId: string, firstAgent: string): string {
+export function buildHerdrMirrorName(instanceId: string, runId: string, firstAgent: string): string {
+	const instance = sanitizeNamePart(instanceId, "inst");
 	const run = sanitizeNamePart(runId, "run");
 	const agent = sanitizeNamePart(firstAgent, "agent");
-	const base = `${HC_NAME_PREFIX}-${run}`;
-	const available = MAX_HC_NAME_LENGTH - base.length - 1;
-	if (available < 1) return base.slice(0, MAX_HC_NAME_LENGTH);
-	return `${base}-${agent.slice(0, available)}`.slice(0, MAX_HC_NAME_LENGTH);
+	const base = `${HC_NAME_PREFIX}-${instance}-${run}`;
+	if (base.length <= MAX_HC_NAME_LENGTH) {
+		const available = MAX_HC_NAME_LENGTH - base.length - 1;
+		return available >= 1 ? `${base}-${agent.slice(0, available)}` : base;
+	}
+	const prefix = `${HC_NAME_PREFIX}-`;
+	const runSuffix = `-${run}`;
+	const instanceBudget = MAX_HC_NAME_LENGTH - prefix.length - runSuffix.length;
+	if (instanceBudget >= 1) return `${prefix}${instance.slice(0, instanceBudget)}${runSuffix}`;
+	const nameWithRun = `${prefix}${run}`;
+	if (nameWithRun.length <= MAX_HC_NAME_LENGTH) return nameWithRun;
+	return `${prefix}${run.slice(0, MAX_HC_NAME_LENGTH - prefix.length)}`;
 }
 
 export function buildHerdrMirrorArgs(input: HerdrMirrorArgsInput): string[] {
@@ -177,12 +188,13 @@ export function buildHerdrMirrorArgs(input: HerdrMirrorArgsInput): string[] {
 		"--json",
 		"--rm",
 		"--name",
-		buildHerdrMirrorName(input.runId, input.firstAgent),
+		buildHerdrMirrorName(input.instanceId, input.runId, input.firstAgent),
 		"--cwd",
 		input.cwd,
 		input.nodePath ?? process.execPath,
 		"--experimental-strip-types",
 		input.mirrorScriptPath ?? MIRROR_SCRIPT_PATH,
+		input.instanceId,
 		input.runId,
 	];
 }
@@ -204,6 +216,10 @@ export async function detectHerdrRunning(options: HerdrDetectionOptions = {}): P
 export function createHerdrMirror(options: CreateHerdrMirrorOptions = {}): HerdrMirrorController {
 	const env = options.env ?? process.env;
 	const runner = options.runner ?? defaultRunner;
+	if (!options.instanceId) {
+		throw new Error('createHerdrMirror requires the "instanceId" option');
+	}
+	const instanceId = options.instanceId;
 	const statusTimeoutMs = options.statusTimeoutMs ?? HERDR_STATUS_TIMEOUT_MS;
 	const launchTimeoutMs = options.launchTimeoutMs ?? HERDR_LAUNCH_TIMEOUT_MS;
 	const nodePath = options.nodePath ?? process.execPath;
@@ -232,6 +248,7 @@ export function createHerdrMirror(options: CreateHerdrMirrorOptions = {}): Herdr
 		void (async () => {
 			if (!(await ensureRunning())) return;
 			const args = buildHerdrMirrorArgs({
+				instanceId,
 				runId: target.runId,
 				firstAgent: target.firstAgent,
 				cwd: target.cwd,

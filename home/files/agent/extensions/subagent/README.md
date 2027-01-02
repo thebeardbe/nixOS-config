@@ -63,9 +63,20 @@ rendered line is sanitised again before reaching a terminal. The tracker exposes
 into width-aware screen lines with optional height and scroll offset; the
 in-pi overlay and the herdr mirror share it.
 
-Each background run writes `/tmp/pi-subagents/<runId>.jsonl` (mode default).
-`progressLogPath(runId)` in `background-progress-log.ts` is the single path
-helper. The first line is `{"runId","mode","agents","cwd","startedAt"}`, each
+At extension load each pi process creates one short instance id (pid in base36
+plus 3 random hex bytes from `node:crypto`), shared by the progress runtime and
+the herdr controller. Both factories require the caller to pass that shared
+`instanceId` and throw a clear Error naming the option when it is omitted. Each
+background run writes
+`/tmp/pi-subagents/<instanceId>-<runId>.jsonl` (mode default), and
+`progressLogPath(instanceId, runId)` in `background-progress-log.ts` is the
+single path helper; it rejects either id unless it matches `^[A-Za-z0-9_-]+$`.
+Run ids still restart at `bg-1` per session, but the
+instance id keeps concurrent sessions from sharing or reading each other's
+logs, so their mirrors and finished lines no longer collide. The first line is
+`{"runId","instanceId","mode","agents","cwd","startedAt"}` whose
+`instanceId` matches the one in `/tmp/pi-subagents/<instanceId>-<runId>.jsonl`,
+each
 progress event adds `{"timestamp"}` to the normalized event, and the final
 line is `{"state","finishedAt"}`. Normalized events are `tool_start`
 (`{type,tool,summary}`), `tool_end` (`{type,tool,ok,durationMs?,text}`) and
@@ -76,7 +87,8 @@ The log is bounded: once it grows past 800 lines it is rewritten atomically
 recent 400 lines, preserving order and keeping the final line. The mirror reads
 it incrementally from the last byte offset, buffers a partial trailing line,
 and restarts parsing cleanly when the file is replaced (new inode) or shrinks.
-`session_start` removes logs older than 24 hours, ignoring cleanup errors.
+`session_start` removes all `*.jsonl` logs older than 24 hours, including old
+`bg-N.jsonl` files, ignoring cleanup errors.
 
 On background start and finish the extension sets
 `ctx.ui.setStatus("subagents", text)` on the latest tool context, guarded when
@@ -149,25 +161,33 @@ no mirror, no warning, and the pi viewer keeps working.
 For each background run, once, `background-herdr.ts` launches a mirror terminal:
 
 ```
-hc run --bg --json --rm --name sub-<runId>-<first agent> --cwd <cwd> \
-  node --experimental-strip-types <extension>/mirror.ts <runId>
+hc run --bg --json --rm --name sub-<instanceId>-<runId>-<first agent> --cwd <cwd> \
+  node --experimental-strip-types <extension>/mirror.ts <instanceId> <runId>
 ```
 
 The inherited environment keeps `HC_TERMINAL_ID`, and no `--no-parent` is
 passed, so the mirror is a child of this session's terminal and appears under
 the session in herdr-app. `--rm` removes it when it exits. Names follow hc's
-rule of 1-32 characters from `a-z 0-9 - _`; the first agent name is sanitised
-and the total is capped at 32. A launch failure (hc error, non-JSON output or
+rule of 1-32 characters from `a-z 0-9 - _`; the instance id, run id and first
+agent name are sanitised and the total is capped at 32. When the cap bites the
+builder truncates the agent first, then the instance, while keeping the run id
+suffix intact (falling back to `sub-<runId>` if no instance characters fit), so
+two different run ids for the same instance and agent never produce the same
+mirror name. A launch failure (hc error, non-JSON output or
 timeout) warns once through the normal warning path and never blocks or fails
 the subagent run. If hc dies mid-run, only the mirror fails; the pi viewer and
 the run continue. The captured hc output is `{"address":"t39","agent":...,
 "parent":"t1","state":"live",...}`; the `address` is stored on the run.
 
-`mirror.ts` polls `/tmp/pi-subagents/<runId>.jsonl` every 300ms (no `fs.watch`)
-and parses the start line, events and finished line incrementally through the
-shared tracker, so it renders the same transcript as the pi overlay. It
-validates `runId` against `^[A-Za-z0-9_-]+$` before building the log path and
-exits non-zero with a usage error otherwise. The header shows
+`mirror.ts` polls `/tmp/pi-subagents/<instanceId>-<runId>.jsonl` every 300ms
+(no `fs.watch`) and parses the start line, events and finished line
+incrementally through the shared tracker, so it renders the same transcript as
+the pi overlay. It validates both `instanceId` and `runId` against
+`^[A-Za-z0-9_-]+$` before building the log path through the shared helper and
+exits non-zero with a usage error otherwise. If the log's start line names a
+different run id or a different instance id, the mirror prints a clear message
+and exits non-zero instead of rendering a foreign log; legacy logs without an
+`instanceId` still parse and are checked by run id only. The header shows
 run id, mode, agent(s), state, elapsed time and current activity; below it is
 the transcript tail sized to `process.stdout.columns` and `rows` (defaults
 80x24). It clears the screen and homes the cursor on change or once a second

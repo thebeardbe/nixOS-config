@@ -275,32 +275,75 @@ describe("herdr run output parsing", () => {
 
 describe("herdr mirror naming and launch args", () => {
   it("builds sanitized hc names within 1-32 characters", () => {
-    assert.equal(buildHerdrMirrorName("bg-3", "builder"), "sub-bg-3-builder");
-    assert.equal(buildHerdrMirrorName("BG 3/4", "My Agent!"), "sub-bg-3-4-my-agent");
-    assert.equal(buildHerdrMirrorName("", ""), "sub-run-agent");
-    assert.equal(buildHerdrMirrorName("---", "---"), "sub-run-agent");
+    assert.equal(buildHerdrMirrorName("inst-1", "bg-3", "builder"), "sub-inst-1-bg-3-builder");
+    assert.equal(
+      buildHerdrMirrorName("INST 1/2", "BG 3/4", "My Agent!"),
+      "sub-inst-1-2-bg-3-4-my-agent",
+    );
+    assert.equal(buildHerdrMirrorName("", "", ""), "sub-inst-run-agent");
+    assert.equal(buildHerdrMirrorName("---", "---", "---"), "sub-inst-run-agent");
 
-    const longRun = buildHerdrMirrorName(`bg-${"a".repeat(40)}`, "builder");
+    const longRun = buildHerdrMirrorName("inst-a", `bg-${"a".repeat(40)}`, "builder");
     assert.equal(longRun.length, 32);
     assert.equal(longRun.startsWith("sub-"), true);
 
-    const longAgent = buildHerdrMirrorName("bg-3", "X".repeat(40));
-    assert.equal(longAgent, `sub-bg-3-${"x".repeat(23)}`);
+    const longAgent = buildHerdrMirrorName("inst-a", "bg-3", "X".repeat(40));
+    assert.equal(longAgent, `sub-inst-a-bg-3-${"x".repeat(16)}`);
     assert.equal(longAgent.length, 32);
 
     for (const name of [
-      buildHerdrMirrorName("bg-3", "builder"),
-      buildHerdrMirrorName("BG 3/4", "My Agent!"),
+      buildHerdrMirrorName("inst-1", "bg-3", "builder"),
+      buildHerdrMirrorName("INST 1/2", "BG 3/4", "My Agent!"),
       longRun,
       longAgent,
-      buildHerdrMirrorName("", ""),
+      buildHerdrMirrorName("", "", ""),
     ]) {
       assert.match(name, /^[a-z0-9_-]{1,32}$/);
     }
   });
 
-  it("builds the mirror command without --no-parent and with the node/mirror/runId tail", () => {
+  it("separates mirror names for different instances with the same runId and stays stable", () => {
+    const first = buildHerdrMirrorName("inst-a", "bg-7", "builder");
+    const second = buildHerdrMirrorName("inst-b", "bg-7", "builder");
+    assert.equal(first, "sub-inst-a-bg-7-builder");
+    assert.equal(second, "sub-inst-b-bg-7-builder");
+    assert.notEqual(first, second);
+    assert.equal(buildHerdrMirrorName("inst-a", "bg-7", "builder"), first);
+    assert.equal(buildHerdrMirrorName("inst-b", "bg-7", "builder"), second);
+  });
+
+  it("keeps the sub- prefix, 32-char cap and charset for long agent names across instances", () => {
+    const names = ["inst-a", "inst-b"].map((instanceId) =>
+      buildHerdrMirrorName(instanceId, "bg-7", "VeryLongAgentName".repeat(5)),
+    );
+    assert.notEqual(names[0], names[1]);
+    for (const name of names) {
+      assert.equal(name.startsWith("sub-"), true, `${name} keeps the sub- prefix`);
+      assert.ok(name.length <= 32, `${name} is at most 32 chars`);
+      assert.match(name, /^[a-z0-9_-]+$/);
+      assert.equal(name.length, 32);
+    }
+  });
+
+  it("truncates a long instance id while keeping distinct run suffixes, the sub- prefix and charset", () => {
+    const instanceId = `inst-${"x".repeat(48)}`;
+    const first = buildHerdrMirrorName(instanceId, "bg-41", "builder");
+    const second = buildHerdrMirrorName(instanceId, "bg-42", "builder");
+    assert.notEqual(first, second);
+    for (const [name, runId] of [
+      [first, "bg-41"],
+      [second, "bg-42"],
+    ]) {
+      assert.ok(name.length <= 32, `${name} is at most 32 chars`);
+      assert.equal(name.startsWith("sub-"), true, `${name} keeps the sub- prefix`);
+      assert.equal(name.endsWith(`-${runId}`), true, `${name} keeps the run id suffix`);
+      assert.match(name, /^[a-z0-9_-]+$/);
+    }
+  });
+
+  it("builds the mirror command without --no-parent and with the node/mirror/instanceId/runId tail", () => {
     const args = buildHerdrMirrorArgs({
+      instanceId: "inst-a",
       runId: "bg-3",
       firstAgent: "builder",
       cwd: "/work/project",
@@ -313,35 +356,56 @@ describe("herdr mirror naming and launch args", () => {
       "--json",
       "--rm",
       "--name",
-      "sub-bg-3-builder",
+      "sub-inst-a-bg-3-builder",
       "--cwd",
       "/work/project",
       "/usr/bin/node",
       "--experimental-strip-types",
       "/ext/mirror.ts",
+      "inst-a",
       "bg-3",
     ]);
     assert.equal(args.includes("--no-parent"), false);
   });
 
   it("defaults nodePath to process.execPath and mirrorScriptPath to the shipped mirror", () => {
-    const args = buildHerdrMirrorArgs({ runId: "bg-7", firstAgent: "scout", cwd: "/work" });
+    const args = buildHerdrMirrorArgs({
+      instanceId: "inst-a",
+      runId: "bg-7",
+      firstAgent: "scout",
+      cwd: "/work",
+    });
     assert.equal(args[8], process.execPath);
     assert.equal(args[9], "--experimental-strip-types");
     assert.equal(args[10], MIRROR_SCRIPT_PATH);
-    assert.equal(args[11], "bg-7");
+    assert.equal(args[11], "inst-a");
+    assert.equal(args[12], "bg-7");
     assert.equal(path.isAbsolute(MIRROR_SCRIPT_PATH), true);
     assert.equal(MIRROR_SCRIPT_PATH.endsWith(`${path.sep}mirror.ts`), true);
   });
 });
 
 describe("herdr mirror controller", () => {
+  it("requires a non-empty instanceId option", () => {
+    for (const options of [
+      {},
+      { env: {} },
+      { env: {}, instanceId: "" },
+      { env: {}, instanceId: undefined },
+    ]) {
+      assert.throws(
+        () => createHerdrMirror(options),
+        /createHerdrMirror requires the "instanceId" option/,
+      );
+    }
+  });
+
   it("does nothing synchronously when SUBAGENTS_HERDR disables it", () => {
     for (const value of ["off", "0", "false", "FALSE"]) {
       const { runner, calls } = makeRunner(async () => {
         throw new Error("runner must not be called when disabled");
       });
-      const controller = createHerdrMirror({ env: { SUBAGENTS_HERDR: value }, runner });
+      const controller = createHerdrMirror({ env: { SUBAGENTS_HERDR: value }, runner, instanceId: "inst-test" });
       let warned = false;
       let addressed = false;
       controller.launch({
@@ -371,7 +435,7 @@ describe("herdr mirror controller", () => {
       async () => ({ stdout: "not json\n", stderr: "" }),
     ]) {
       const { runner, calls } = makeRunner(handler);
-      const controller = createHerdrMirror({ env: {}, runner });
+      const controller = createHerdrMirror({ env: {}, runner, instanceId: "inst-test" });
       let warned = false;
       let addressed = false;
       controller.launch({
@@ -405,6 +469,7 @@ describe("herdr mirror controller", () => {
       mirrorScriptPath: "/ext/mirror.ts",
       statusTimeoutMs: 123,
       launchTimeoutMs: 456,
+      instanceId: "inst-3",
     });
     let warning;
     let address;
@@ -433,6 +498,7 @@ describe("herdr mirror controller", () => {
     assert.deepEqual(
       launchCall.args,
       buildHerdrMirrorArgs({
+        instanceId: "inst-3",
         runId: "bg-3",
         firstAgent: "builder",
         cwd: "/work",
@@ -440,10 +506,37 @@ describe("herdr mirror controller", () => {
         mirrorScriptPath: "/ext/mirror.ts",
       }),
     );
+    assert.equal(launchCall.args.at(-2), "inst-3");
+    assert.equal(launchCall.args.at(-1), "bg-3");
     assert.equal(launchCall.args.includes("--no-parent"), false);
     assert.equal(launchCall.options.timeoutMs, 456);
     assert.equal(launchCall.options.env, env);
     assert.equal(launchCall.options.env.HC_TERMINAL_ID, "term-1");
+  });
+
+  it("launches distinct mirror names for different instances sharing one runId", async () => {
+    const names = [];
+    for (const instanceId of ["inst-a", "inst-b"]) {
+      const { runner, calls } = makeRunner(async (call) => {
+        if (call.args[1] === "status") return STATUS_OK;
+        return { stdout: '{"address":"t42"}\n', stderr: "" };
+      });
+      const controller = createHerdrMirror({ env: {}, runner, instanceId });
+      await new Promise((resolve, reject) => {
+        controller.launch({
+          target: { runId: "bg-5", firstAgent: "builder", cwd: "/work" },
+          warn: (message) => reject(new Error(message)),
+          onAddress: resolve,
+        });
+      });
+      const launchCall = calls[1];
+      assert.equal(launchCall.args.at(-2), instanceId);
+      assert.equal(launchCall.args.at(-1), "bg-5");
+      names.push(launchCall.args[launchCall.args.indexOf("--name") + 1]);
+    }
+    assert.notEqual(names[0], names[1]);
+    assert.equal(names[0], "sub-inst-a-bg-5-builder");
+    assert.equal(names[1], "sub-inst-b-bg-5-builder");
   });
 
   it("caches a positive detection per session and re-checks after resetSession", async () => {
@@ -457,7 +550,7 @@ describe("herdr mirror controller", () => {
       launchCount += 1;
       return { stdout: JSON.stringify({ address: `t${launchCount}` }), stderr: "" };
     });
-    const controller = createHerdrMirror({ env: {}, runner });
+    const controller = createHerdrMirror({ env: {}, runner, instanceId: "inst-test" });
     const launchOnce = (runId) =>
       new Promise((resolve, reject) => {
         controller.launch({
@@ -494,7 +587,7 @@ describe("herdr mirror controller", () => {
       launchCount += 1;
       return { stdout: JSON.stringify({ address: `t${launchCount}` }), stderr: "" };
     });
-    const controller = createHerdrMirror({ env: {}, runner });
+    const controller = createHerdrMirror({ env: {}, runner, instanceId: "inst-test" });
     const launchOnce = (runId) =>
       new Promise((resolve, reject) => {
         controller.launch({
@@ -526,7 +619,7 @@ describe("herdr mirror controller", () => {
       if (launchCount === 1) throw new Error("hc boom");
       return { stdout: '{"address":"t9"}', stderr: "" };
     });
-    const controller = createHerdrMirror({ env: {}, runner });
+    const controller = createHerdrMirror({ env: {}, runner, instanceId: "inst-test" });
     const warnings = [];
     let resolveWarn;
     const warned = new Promise((resolve) => {
@@ -570,7 +663,7 @@ describe("herdr mirror controller", () => {
       if (launchCount === 1) return { stdout: "not json\n", stderr: "" };
       return { stdout: '{"address":"t10"}', stderr: "" };
     });
-    const controller = createHerdrMirror({ env: {}, runner });
+    const controller = createHerdrMirror({ env: {}, runner, instanceId: "inst-test" });
     const warnings = [];
     let resolveWarn;
     const warned = new Promise((resolve) => {

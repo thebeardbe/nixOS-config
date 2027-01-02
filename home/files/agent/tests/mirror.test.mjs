@@ -1,10 +1,13 @@
 // Tests for extensions/subagent/mirror.ts pure log parsing/frame rendering and
-// the shared pi-subagent OSC 7501 sequences. The terminal polling loop in main()
-// is not imported or spawned here, so no terminal output or /tmp log is touched.
+// the shared pi-subagent OSC 7501 sequences. The pure tests never touch /tmp;
+// the spawned validation tests create unique temporary logs under
+// /tmp/pi-subagents and remove them in finally blocks.
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -30,6 +33,7 @@ const { formatProgramStatus } = await load(
 );
 
 const START = {
+  instanceId: "inst-1",
   runId: "bg-1",
   mode: "single",
   agents: ["builder"],
@@ -51,6 +55,31 @@ describe("mirror parseProgressLog", () => {
     assert.equal(parsed.currentActivity, "writing response");
     assert.deepEqual(parsed.entries, [{ kind: "state", text: "started" }]);
     assert.equal("finishedAt" in parsed, false);
+  });
+
+  it("keeps the start-line instanceId and parses legacy start lines without one", () => {
+    const current = parseProgressLog(logText(START));
+    assert.equal(current.instanceId, "inst-1");
+
+    const legacyStart = {
+      runId: "bg-legacy",
+      mode: "single",
+      agents: ["builder"],
+      cwd: "/work",
+      startedAt: 1_000,
+    };
+    const legacy = parseProgressLog(
+      logText(
+        legacyStart,
+        { type: "assistant_text", text: "legacy event", timestamp: 1_100 },
+        { state: "completed", finishedAt: 1_200 },
+      ),
+    );
+    assert.ok(legacy, "legacy start line without instanceId must still parse");
+    assert.equal(legacy.runId, "bg-legacy");
+    assert.equal("instanceId" in legacy, false);
+    assert.equal(legacy.state, "completed");
+    assert.deepEqual(legacy.entries.map((entry) => entry.text), ["started", "legacy event", "completed"]);
   });
 
   it("parses a partial log while running and ignores malformed, incomplete and invalid lines", () => {
@@ -311,8 +340,9 @@ describe("mirror timeout helpers", () => {
   });
 });
 
-describe("mirror runId validation", () => {
-  const runMirror = (args) =>
+describe("mirror instanceId and runId validation", () => {
+  const LOG_DIR = "/tmp/pi-subagents";
+  const runMirror = (args, env = {}) =>
     spawnSync(process.execPath, ["--experimental-strip-types", MIRROR_FILE, ...args], {
       encoding: "utf8",
       timeout: 5_000,
@@ -320,28 +350,268 @@ describe("mirror runId validation", () => {
         ...process.env,
         SUBAGENTS_MIRROR_MAX_MS: "1",
         SUBAGENTS_MIRROR_STALL_MS: "3600000",
+        ...env,
       },
     });
 
-  it("rejects traversal, path separators and an empty runId", () => {
-    for (const bad of ["../x", "a/b"]) {
-      const result = runMirror([bad]);
-      assert.notEqual(result.status, 0, `${JSON.stringify(bad)} must fail`);
-      assert.match(result.stderr, /invalid runId/);
-      assert.match(result.stderr, /usage: mirror\.ts <runId>/);
+  const withLogFile = (fileName, records, fn) => {
+    let dirExisted = true;
+    try {
+      fs.statSync(LOG_DIR);
+    } catch {
+      dirExisted = false;
     }
-    for (const args of [[""], []]) {
-      const result = runMirror(args);
-      assert.notEqual(result.status, 0, `${JSON.stringify(args)} must fail`);
-      assert.match(result.stderr, /usage: mirror\.ts <runId>/);
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    const logFile = path.join(LOG_DIR, fileName);
+    fs.writeFileSync(
+      logFile,
+      `${records.map((record) => JSON.stringify(record)).join("\n")}\n`,
+      "utf8",
+    );
+    try {
+      fn(logFile);
+    } finally {
+      fs.rmSync(logFile, { force: true });
+      if (!dirExisted) {
+        try {
+          fs.rmdirSync(LOG_DIR);
+        } catch {
+          // Another test or process may have recreated files in the directory.
+        }
+      }
+    }
+  };
+  const withTempLog = (instanceId, runId, records, fn) =>
+    withLogFile(`${instanceId}-${runId}.jsonl`, records, fn);
+  const uniqueId = (prefix) =>
+    `${prefix}-${process.pid.toString(36)}-${randomBytes(4).toString("hex")}`;
+
+  it("rejects traversal, path separators and invalid characters in instanceId", () => {
+    for (const bad of ["../x", "a/b", "bad id", "inst.1", "inst;rm"]) {
+      const result = runMirror([bad, "bg-1"]);
+      assert.notEqual(result.status, 0, `${JSON.stringify(bad)} instanceId must fail`);
+      assert.match(result.stderr, /invalid instanceId/);
+      assert.match(result.stderr, /usage: mirror\.ts <instanceId> <runId>/);
     }
   });
 
-  it("accepts a safe runId like bg-1", () => {
-    const result = runMirror(["bg-1"]);
+  it("rejects traversal, path separators and invalid characters in runId", () => {
+    for (const bad of ["../x", "a/b", "bad id", "run.1", "run;rm"]) {
+      const result = runMirror(["inst-1", bad]);
+      assert.notEqual(result.status, 0, `${JSON.stringify(bad)} runId must fail`);
+      assert.match(result.stderr, /invalid runId/);
+      assert.match(result.stderr, /usage: mirror\.ts <instanceId> <runId>/);
+    }
+  });
+
+  it("rejects missing or empty instanceId and runId with usage", () => {
+    for (const args of [[], ["inst-1"], ["", "bg-1"], ["inst-1", ""], [""]]) {
+      const result = runMirror(args);
+      assert.notEqual(result.status, 0, `${JSON.stringify(args)} must fail`);
+      assert.match(result.stderr, /usage: mirror\.ts <instanceId> <runId>/);
+    }
+  });
+
+  it("accepts a valid instanceId and runId pair and uses the instance-scoped path", () => {
+    const result = runMirror(["inst-1", "bg-1"]);
     assert.notEqual(result.status, null, "mirror should exit within the timeout");
-    assert.doesNotMatch(result.stderr, /invalid runId/);
-    assert.match(result.stdout, /bg-1/);
+    assert.doesNotMatch(result.stderr, /invalid (instanceId|runId)/);
+    assert.match(`${result.stdout}\n${result.stderr}`, /\/tmp\/pi-subagents\/inst-1-bg-1\.jsonl/);
+  });
+
+  it("refuses a foreign log whose start line has a different runId", () => {
+    const instanceId = `mirror-test-${process.pid.toString(36)}-${randomBytes(4).toString("hex")}`;
+    withTempLog(
+      instanceId,
+      "bg-target",
+      [
+        {
+          instanceId,
+          runId: "bg-foreign",
+          mode: "single",
+          agents: ["builder"],
+          cwd: "/work",
+          startedAt: 1_000,
+        },
+      ],
+      () => {
+        const result = runMirror([instanceId, "bg-target"], {
+          SUBAGENTS_MIRROR_MAX_MS: "10000",
+          SUBAGENTS_MIRROR_STALL_MS: "3600000",
+        });
+        assert.notEqual(result.status, null, "mirror should exit promptly on a foreign log");
+        assert.notEqual(result.status, 0, "foreign log must produce a non-zero exit");
+        const output = `${result.stdout}\n${result.stderr}`;
+        assert.match(output, /Mirror failed/);
+        assert.match(output, /progress log belongs to run bg-foreign/);
+        assert.match(output, /not bg-target/);
+      },
+    );
+  });
+
+  it("refuses a log whose start line has a different instanceId even when the runId matches", () => {
+    const instanceId = uniqueId("mirror-mine");
+    const foreignInstance = uniqueId("mirror-foreign");
+    withTempLog(
+      instanceId,
+      "bg-target",
+      [
+        {
+          instanceId: foreignInstance,
+          runId: "bg-target",
+          mode: "single",
+          agents: ["builder"],
+          cwd: "/work",
+          startedAt: 1_000,
+        },
+      ],
+      () => {
+        const result = runMirror([instanceId, "bg-target"], {
+          SUBAGENTS_MIRROR_MAX_MS: "10000",
+          SUBAGENTS_MIRROR_STALL_MS: "3600000",
+        });
+        assert.notEqual(result.status, null, "mirror should exit promptly on a foreign log");
+        assert.notEqual(result.status, 0, "foreign instance log must produce a non-zero exit");
+        const output = `${result.stdout}\n${result.stderr}`;
+        assert.match(output, /Mirror failed/);
+        assert.equal(output.includes("progress log belongs to instance"), true, output);
+        assert.equal(output.includes(foreignInstance), true, output);
+        assert.equal(output.includes(`not ${instanceId}`), true, output);
+      },
+    );
+  });
+
+  it("accepts a log whose instanceId and runId both match", () => {
+    const instanceId = uniqueId("mirror-match");
+    const runId = "bg-target";
+    withTempLog(
+      instanceId,
+      runId,
+      [
+        {
+          instanceId,
+          runId,
+          mode: "single",
+          agents: ["builder"],
+          cwd: "/work",
+          startedAt: 1_000,
+        },
+        { type: "assistant_text", text: "MATCHED-LOG-CONTENT", timestamp: 1_100 },
+        { state: "completed", finishedAt: 1_200 },
+      ],
+      () => {
+        const result = runMirror([instanceId, runId], {
+          SUBAGENTS_MIRROR_MAX_MS: "10000",
+          SUBAGENTS_MIRROR_STALL_MS: "3600000",
+        });
+        assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+        const output = `${result.stdout}\n${result.stderr}`;
+        assert.equal(output.includes("MATCHED-LOG-CONTENT"), true, output);
+        assert.equal(output.includes("Mirror failed"), false, output);
+      },
+    );
+  });
+
+  it("accepts a legacy log without instanceId when the runId matches", () => {
+    const instanceId = uniqueId("mirror-legacy");
+    const runId = "bg-target";
+    withTempLog(
+      instanceId,
+      runId,
+      [
+        {
+          runId,
+          mode: "single",
+          agents: ["builder"],
+          cwd: "/work",
+          startedAt: 1_000,
+        },
+        { type: "assistant_text", text: "LEGACY-LOG-CONTENT", timestamp: 1_100 },
+        { state: "completed", finishedAt: 1_200 },
+      ],
+      () => {
+        const result = runMirror([instanceId, runId], {
+          SUBAGENTS_MIRROR_MAX_MS: "10000",
+          SUBAGENTS_MIRROR_STALL_MS: "3600000",
+        });
+        assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+        const output = `${result.stdout}\n${result.stderr}`;
+        assert.equal(output.includes("LEGACY-LOG-CONTENT"), true, output);
+        assert.equal(output.includes("Mirror failed"), false, output);
+      },
+    );
+  });
+
+  it("does not read a legacy shared-path log for the same runId and fails on its own missing log", () => {
+    const instanceId = uniqueId("mirror-scoped");
+    const runId = uniqueId("bg-legacy");
+    withLogFile(
+      `${runId}.jsonl`,
+      [
+        {
+          runId,
+          mode: "single",
+          agents: ["builder"],
+          cwd: "/work",
+          startedAt: 1_000,
+        },
+        { type: "assistant_text", text: "SECRET-FROM-LEGACY-SHARED-PATH", timestamp: 1_100 },
+        { state: "completed", finishedAt: 1_200 },
+      ],
+      () => {
+        const result = runMirror([instanceId, runId], {
+          SUBAGENTS_MIRROR_MAX_MS: "500",
+          SUBAGENTS_MIRROR_STALL_MS: "3600000",
+        });
+        assert.notEqual(result.status, null, "mirror should exit within the timeout");
+        assert.notEqual(result.status, 0, "mirror must not accept the legacy shared log");
+        const output = `${result.stdout}\n${result.stderr}`;
+        assert.equal(
+          output.includes("SECRET-FROM-LEGACY-SHARED-PATH"),
+          false,
+          "mirror must not render a legacy shared-path log",
+        );
+        assert.equal(output.includes(`${instanceId}-${runId}.jsonl`), true, output);
+        assert.equal(output.includes(`/tmp/pi-subagents/${runId}.jsonl`), false, output);
+      },
+    );
+  });
+
+  it("does not read another instance's log with the same runId", () => {
+    const otherInstance = uniqueId("mirror-other");
+    const instanceId = uniqueId("mirror-mine");
+    withTempLog(
+      otherInstance,
+      "bg-1",
+      [
+        {
+          instanceId: otherInstance,
+          runId: "bg-1",
+          mode: "single",
+          agents: ["builder"],
+          cwd: "/work",
+          startedAt: 1_000,
+        },
+        { type: "assistant_text", text: "SECRET-FROM-OTHER-INSTANCE", timestamp: 1_100 },
+        { state: "completed", finishedAt: 1_200 },
+      ],
+      () => {
+        const result = runMirror([instanceId, "bg-1"], {
+          SUBAGENTS_MIRROR_MAX_MS: "500",
+          SUBAGENTS_MIRROR_STALL_MS: "3600000",
+        });
+        assert.notEqual(result.status, null, "mirror should exit within the timeout");
+        assert.notEqual(result.status, 0, "mirror must not fall back to the other instance");
+        const output = `${result.stdout}\n${result.stderr}`;
+        assert.equal(
+          output.includes("SECRET-FROM-OTHER-INSTANCE"),
+          false,
+          "mirror must not render another instance's log",
+        );
+        assert.match(output, /mirror-mine-/);
+      },
+    );
+    assert.match(otherInstance, /^[A-Za-z0-9_-]+$/);
   });
 });
 

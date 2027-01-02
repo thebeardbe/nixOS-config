@@ -1,8 +1,9 @@
 // Tests for extensions/subagent/background-progress-log.ts.
 //
-// A module hook redirects node:fs for this module only into a per-test temp
-// directory, so nothing here reads, writes or cleans real /tmp/pi-subagents
-// logs. The real path helper is still exercised against the production prefix.
+// A module hook redirects node:fs/fs for background-progress-log.ts and its
+// sibling background-progress-path.ts into a per-test temp directory, so nothing
+// here reads, writes or cleans real /tmp/pi-subagents logs. The real path helper
+// is still exercised against the production prefix.
 
 import { after, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -111,7 +112,8 @@ registerHooks({
     if (
       (specifier === "node:fs" || specifier === "fs") &&
       typeof context.parentURL === "string" &&
-      context.parentURL.endsWith("/background-progress-log.ts")
+      (context.parentURL.endsWith("/background-progress-log.ts") ||
+        context.parentURL.endsWith("/background-progress-path.ts"))
     ) {
       return { url: "stub:progress-log-fs", shortCircuit: true };
     }
@@ -136,10 +138,12 @@ const {
 } = await import(pathToFileURL(path.join(AGENT_ROOT, "extensions", "subagent", "background-progress-log.ts")).href);
 
 const state = globalThis.__progressLogTest;
-const fileFor = (runId) => path.join(tempDir, `${runId}.jsonl`);
-const readJsonLines = (runId) =>
+const INSTANCE = "inst-1";
+const fileFor = (runId, instanceId = INSTANCE) =>
+  path.join(tempDir, `${instanceId}-${runId}.jsonl`);
+const readJsonLines = (runId, instanceId = INSTANCE) =>
   fs
-    .readFileSync(fileFor(runId), "utf8")
+    .readFileSync(fileFor(runId, instanceId), "utf8")
     .trimEnd()
     .split("\n")
     .map((line) => JSON.parse(line));
@@ -161,11 +165,38 @@ after(() => {
 });
 
 describe("progress log path helper", () => {
-  it("places logs under /tmp/pi-subagents/<runId>.jsonl", () => {
+  it("places logs under /tmp/pi-subagents/<instanceId>-<runId>.jsonl", () => {
     assert.equal(PROGRESS_LOG_DIR, "/tmp/pi-subagents");
-    assert.equal(progressLogPath("bg-7"), "/tmp/pi-subagents/bg-7.jsonl");
-    assert.equal(progressLogPath("custom_run"), "/tmp/pi-subagents/custom_run.jsonl");
-    assert.equal(fileFor("bg-7").endsWith("bg-7.jsonl"), true);
+    assert.equal(progressLogPath("inst-a", "bg-7"), "/tmp/pi-subagents/inst-a-bg-7.jsonl");
+    assert.equal(progressLogPath("inst_b", "custom_run"), "/tmp/pi-subagents/inst_b-custom_run.jsonl");
+    assert.equal(fileFor("bg-7").endsWith(`${INSTANCE}-bg-7.jsonl`), true);
+  });
+
+  it("rejects traversal, separators and invalid characters in either id", () => {
+    for (const bad of ["../x", "a/b", "a\\b", "bad id", "inst.1", "inst;rm", "", "üñï"]) {
+      assert.throws(() => progressLogPath(bad, "bg-1"), /Invalid instanceId/, JSON.stringify(bad));
+      assert.throws(() => progressLogPath("inst-1", bad), /Invalid runId/, JSON.stringify(bad));
+    }
+  });
+
+  it("rejects non-string ids instead of coercing them into filenames", () => {
+    for (const bad of [undefined, null, 123]) {
+      assert.throws(() => progressLogPath(bad, "bg-1"), /Invalid instanceId/, String(bad));
+      assert.throws(() => progressLogPath("inst-1", bad), /Invalid runId/, String(bad));
+    }
+  });
+
+  it("accepts normal ids made of letters, digits, underscores and hyphens", () => {
+    assert.equal(progressLogPath("Inst_1-A", "BG_007-x"), "/tmp/pi-subagents/Inst_1-A-BG_007-x.jsonl");
+  });
+
+  it("gives two instances with the same runId distinct paths and is stable per instance", () => {
+    const a = progressLogPath("inst-a", "bg-1");
+    const b = progressLogPath("inst-b", "bg-1");
+    assert.notEqual(a, b);
+    assert.equal(a, "/tmp/pi-subagents/inst-a-bg-1.jsonl");
+    assert.equal(b, "/tmp/pi-subagents/inst-b-bg-1.jsonl");
+    assert.equal(progressLogPath("inst-a", "bg-1"), a);
   });
 });
 
@@ -173,6 +204,7 @@ describe("JSONL progress log writer", () => {
   it("writes the start, event and finish line shapes in order", () => {
     const warns = [];
     const start = {
+      instanceId: INSTANCE,
       runId: "bg-shape",
       mode: "parallel",
       agents: ["alpha", "beta"],
@@ -180,7 +212,7 @@ describe("JSONL progress log writer", () => {
       startedAt: 1_000,
     };
     const log = createProgressLog(start, (message) => warns.push(message));
-    assert.equal(log.path, progressLogPath("bg-shape"));
+    assert.equal(log.path, progressLogPath(INSTANCE, "bg-shape"));
 
     log.appendEvent({ type: "tool_start", tool: "bash", summary: "bash: sleep 1" }, 1_100);
     log.appendEvent(
@@ -215,6 +247,7 @@ describe("JSONL progress log writer", () => {
   it("serializes many appends in call order with a trailing newline per line", () => {
     const log = createProgressLog(
       {
+        instanceId: INSTANCE,
         runId: "bg-many",
         mode: "single",
         agents: ["scout"],
@@ -237,11 +270,12 @@ describe("JSONL progress log writer", () => {
     assert.deepEqual(events.map((event) => event.timestamp), Array.from({ length: 50 }, (_, i) => i));
     assert.deepEqual(JSON.parse(lines[51]), { state: "failed", finishedAt: 99 });
     assert.equal(state.appends.length, 52);
-    assert.equal(state.appends.every((entry) => entry.path === "/tmp/pi-subagents/bg-many.jsonl"), true);
+    assert.equal(state.appends.every((entry) => entry.path === `/tmp/pi-subagents/${INSTANCE}-bg-many.jsonl`), true);
   });
 
   it("appends instead of overwriting when a log for the same run is created again", () => {
     const start = {
+      instanceId: INSTANCE,
       runId: "bg-append",
       mode: "single",
       agents: ["scout"],
@@ -255,6 +289,24 @@ describe("JSONL progress log writer", () => {
     assert.deepEqual(lines[0], start);
     assert.deepEqual(lines[1], start);
   });
+
+  it("writes the start line with the instanceId and scopes the path by instance", () => {
+    const start = {
+      instanceId: "inst-reg",
+      runId: "bg-reg",
+      mode: "single",
+      agents: ["scout"],
+      cwd: "/work",
+      startedAt: 42,
+    };
+    const log = createProgressLog(start, (message) => assert.fail(`unexpected warning: ${message}`));
+    assert.equal(log.path, progressLogPath("inst-reg", "bg-reg"));
+    const lines = readJsonLines("bg-reg", "inst-reg");
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].instanceId, "inst-reg");
+    assert.deepEqual(lines[0], start);
+    assert.equal(fs.existsSync(fileFor("bg-reg", "inst-reg")), true);
+  });
 });
 
 describe("bounded progress log rewrites", () => {
@@ -262,6 +314,7 @@ describe("bounded progress log rewrites", () => {
     const warns = [];
     const runId = "bg-bounded";
     const start = {
+      instanceId: INSTANCE,
       runId,
       mode: "single",
       agents: ["scout"],
@@ -290,11 +343,11 @@ describe("bounded progress log rewrites", () => {
     assert.deepEqual(lines.slice(1).map((line) => line.text), expected);
     assert.equal(state.writeFiles.length, 1);
     assert.equal(state.renames.length, 1);
-    assert.equal(state.renames[0].from, `${progressLogPath(runId)}.${process.pid}.tmp`);
-    assert.equal(state.renames[0].to, progressLogPath(runId));
+    assert.equal(state.renames[0].from, `${progressLogPath(INSTANCE, runId)}.${process.pid}.tmp`);
+    assert.equal(state.renames[0].to, progressLogPath(INSTANCE, runId));
     assert.deepEqual(
-      fs.readdirSync(tempDir).filter((name) => name.startsWith(`${runId}.jsonl`)),
-      [`${runId}.jsonl`],
+      fs.readdirSync(tempDir).filter((name) => name.startsWith(`${INSTANCE}-${runId}.jsonl`)),
+      [`${INSTANCE}-${runId}.jsonl`],
       "the temporary file is gone after the atomic rename",
     );
 
@@ -310,6 +363,7 @@ describe("bounded progress log rewrites", () => {
     const warns = [];
     const runId = "bg-rewrite-fail";
     const start = {
+      instanceId: INSTANCE,
       runId,
       mode: "single",
       agents: ["scout"],
@@ -356,6 +410,7 @@ describe("bounded progress log rewrites", () => {
     const warns = [];
     const runId = "bg-rename-fail";
     const start = {
+      instanceId: INSTANCE,
       runId,
       mode: "single",
       agents: ["scout"],
@@ -374,8 +429,8 @@ describe("bounded progress log rewrites", () => {
     assert.match(warns[0], /rename denied/);
     assert.match(warns[0], /continuing without log compaction/);
     assert.deepEqual(
-      fs.readdirSync(tempDir).filter((name) => name.startsWith(`${runId}.jsonl`)),
-      [`${runId}.jsonl`],
+      fs.readdirSync(tempDir).filter((name) => name.startsWith(`${INSTANCE}-${runId}.jsonl`)),
+      [`${INSTANCE}-${runId}.jsonl`],
       "the temporary rewrite file is removed after the rename failure",
     );
     const afterFailure = readJsonLines(runId);
@@ -397,8 +452,8 @@ describe("bounded progress log rewrites", () => {
     assert.equal(finished.length, MAX_PROGRESS_LOG_LINES + 3);
     assert.deepEqual(finished.at(-1), { state: "completed", finishedAt: 1_001 });
     assert.deepEqual(
-      fs.readdirSync(tempDir).filter((name) => name.startsWith(`${runId}.jsonl`)),
-      [`${runId}.jsonl`],
+      fs.readdirSync(tempDir).filter((name) => name.startsWith(`${INSTANCE}-${runId}.jsonl`)),
+      [`${INSTANCE}-${runId}.jsonl`],
       "no temporary file remains after subsequent appends",
     );
   });
@@ -407,6 +462,7 @@ describe("bounded progress log rewrites", () => {
     const warns = [];
     const runId = "bg-rename-fail-unlink";
     const start = {
+      instanceId: INSTANCE,
       runId,
       mode: "single",
       agents: ["scout"],
@@ -436,12 +492,13 @@ describe("bounded progress log rewrites", () => {
     assert.equal(lines.length, MAX_PROGRESS_LOG_LINES + 3);
     assert.equal(lines.at(-2).text, "after failure");
     assert.deepEqual(lines.at(-1), { state: "completed", finishedAt: 1_001 });
-    fs.rmSync(path.join(tempDir, `${runId}.jsonl.${process.pid}.tmp`), { force: true });
+    fs.rmSync(path.join(tempDir, `${INSTANCE}-${runId}.jsonl.${process.pid}.tmp`), { force: true });
   });
 });
 
 describe("incremental progress log reader", () => {
   const startFor = (runId, overrides = {}) => ({
+    instanceId: INSTANCE,
     runId,
     mode: "single",
     agents: ["builder"],
@@ -460,7 +517,7 @@ describe("incremental progress log reader", () => {
 
   it("reports a missing file until it appears, then parses start and events", () => {
     const runId = "bg-reader-missing";
-    const reader = createIncrementalProgressLogReader(progressLogPath(runId));
+    const reader = createIncrementalProgressLogReader(progressLogPath(INSTANCE, runId));
     assert.deepEqual(reader.read(), { ok: true, missing: true, changed: false });
 
     fs.writeFileSync(fileFor(runId), `${JSON.stringify(startFor(runId))}\n`, "utf8");
@@ -482,7 +539,7 @@ describe("incremental progress log reader", () => {
       startFor(runId, { agents: ["old"] }),
       { type: "assistant_text", text: "old entry", timestamp: 2 },
     ]);
-    const reader = createIncrementalProgressLogReader(progressLogPath(runId));
+    const reader = createIncrementalProgressLogReader(progressLogPath(INSTANCE, runId));
     const first = reader.read();
     assert.equal(first.missing, false);
     assert.deepEqual(entryTexts(first), ["started", "old entry"]);
@@ -508,7 +565,7 @@ describe("incremental progress log reader", () => {
     const startLine = JSON.stringify(startFor(runId));
     const eventLine = JSON.stringify({ type: "assistant_text", text: "hello", timestamp: 2 });
     fs.writeFileSync(fileFor(runId), `${startLine}\n${eventLine.slice(0, 14)}`, "utf8");
-    const reader = createIncrementalProgressLogReader(progressLogPath(runId));
+    const reader = createIncrementalProgressLogReader(progressLogPath(INSTANCE, runId));
 
     const first = reader.read();
     assert.equal(first.changed, true);
@@ -526,7 +583,7 @@ describe("incremental progress log reader", () => {
       startFor(runId),
       { type: "assistant_text", text: "one", timestamp: 1 },
     ]);
-    const reader = createIncrementalProgressLogReader(progressLogPath(runId));
+    const reader = createIncrementalProgressLogReader(progressLogPath(INSTANCE, runId));
     const first = reader.read();
     assert.deepEqual(entryTexts(first), ["started", "one"]);
 
@@ -551,7 +608,7 @@ describe("incremental progress log reader", () => {
       startFor(runId, { agents: ["old"] }),
       { type: "assistant_text", text: "old entry", timestamp: 2 },
     ]);
-    const reader = createIncrementalProgressLogReader(progressLogPath(runId));
+    const reader = createIncrementalProgressLogReader(progressLogPath(INSTANCE, runId));
     const first = reader.read();
     assert.deepEqual(entryTexts(first), ["started", "old entry"]);
 
@@ -578,7 +635,7 @@ describe("incremental progress log reader", () => {
       startFor(runId, { agents: ["old"] }),
       { type: "assistant_text", text: "old entry with longer text", timestamp: 2 },
     ]);
-    const reader = createIncrementalProgressLogReader(progressLogPath(runId));
+    const reader = createIncrementalProgressLogReader(progressLogPath(INSTANCE, runId));
     const rotated = path.join(tempDir, `${runId}.rotated`);
     fs.writeFileSync(
       rotated,
@@ -606,7 +663,7 @@ describe("incremental progress log reader", () => {
       { type: "assistant_text", text: "first long entry", timestamp: 2 },
       { type: "assistant_text", text: "second long entry", timestamp: 3 },
     ]);
-    const reader = createIncrementalProgressLogReader(progressLogPath(runId));
+    const reader = createIncrementalProgressLogReader(progressLogPath(INSTANCE, runId));
     const first = reader.read();
     assert.equal(first.log.entries.length, 3);
 
@@ -628,6 +685,7 @@ describe("progress log failure handling", () => {
     const warns = [];
     const log = createProgressLog(
       {
+        instanceId: INSTANCE,
         runId: "bg-fail",
         mode: "single",
         agents: ["scout"],
@@ -651,7 +709,14 @@ describe("progress log failure handling", () => {
     assert.equal(warns.length, 1, "a failed log must warn only once");
     assert.equal(state.appends.length, 2, "no writes after the log was disabled");
     assert.deepEqual(readJsonLines("bg-fail"), [
-      { runId: "bg-fail", mode: "single", agents: ["scout"], cwd: "/work", startedAt: 1 },
+      {
+        instanceId: INSTANCE,
+        runId: "bg-fail",
+        mode: "single",
+        agents: ["scout"],
+        cwd: "/work",
+        startedAt: 1,
+      },
       { type: "assistant_text", text: "before", timestamp: 2 },
     ]);
   });
@@ -661,6 +726,7 @@ describe("progress log failure handling", () => {
     state.failMkdir = true;
     const log = createProgressLog(
       {
+        instanceId: INSTANCE,
         runId: "bg-mkdir",
         mode: "single",
         agents: ["scout"],
@@ -680,24 +746,28 @@ describe("progress log failure handling", () => {
 });
 
 describe("progress log cleanup", () => {
-  it("removes logs older than 24h and keeps fresh logs and non-jsonl files", () => {
+  it("removes old-instance and legacy logs older than 24h and keeps fresh logs and non-jsonl files", () => {
     const now = Date.now();
     const hours = 60 * 60 * 1000;
-    const oldLog = path.join(tempDir, "old-run.jsonl");
-    const freshLog = path.join(tempDir, "fresh-run.jsonl");
-    const oldOther = path.join(tempDir, "old-run.txt");
+    const oldLog = path.join(tempDir, "inst-old-bg-1.jsonl");
+    const oldLegacyLog = path.join(tempDir, "bg-legacy.jsonl");
+    const freshLog = path.join(tempDir, "inst-new-bg-1.jsonl");
+    const oldOther = path.join(tempDir, "inst-old-bg-1.txt");
     fs.writeFileSync(oldLog, "{}\n");
+    fs.writeFileSync(oldLegacyLog, "{}\n");
     fs.writeFileSync(freshLog, "{}\n");
     fs.writeFileSync(oldOther, "keep\n");
     const oldTime = new Date(now - 25 * hours);
     const freshTime = new Date(now - 1 * hours);
     fs.utimesSync(oldLog, oldTime, oldTime);
+    fs.utimesSync(oldLegacyLog, oldTime, oldTime);
     fs.utimesSync(oldOther, oldTime, oldTime);
     fs.utimesSync(freshLog, freshTime, freshTime);
 
     cleanupOldProgressLogs(now);
 
-    assert.equal(fs.existsSync(oldLog), false, "a log older than 24h must be removed");
+    assert.equal(fs.existsSync(oldLog), false, "an old-instance log older than 24h must be removed");
+    assert.equal(fs.existsSync(oldLegacyLog), false, "a legacy run-only log older than 24h must be removed");
     assert.equal(fs.existsSync(freshLog), true, "a recent log must be kept");
     assert.equal(fs.existsSync(oldOther), true, "cleanup only touches .jsonl files");
   });

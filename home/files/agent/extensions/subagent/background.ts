@@ -21,7 +21,7 @@ import {
 	type BackgroundLifecycleSink,
 	type BackgroundTerminalOutcome,
 } from "./background-lifecycle.ts";
-import { createBackgroundProgressRuntime } from "./background-progress-runtime.ts";
+import { createBackgroundProgressRuntime, createInstanceId } from "./background-progress-runtime.ts";
 import {
 	BackgroundRunRegistry,
 	type BackgroundRun,
@@ -40,9 +40,10 @@ import type { DispatchDefaults } from "./run.ts";
 import { confirmProjectLocalAgents } from "./shared.ts";
 
 export function registerBackgroundTools(pi: ExtensionAPI): void {
+	const instanceId = createInstanceId();
 	const registry = new BackgroundRunRegistry();
-	const progress = createBackgroundProgressRuntime();
-	const herdr = createHerdrMirror();
+	const progress = createBackgroundProgressRuntime({ instanceId });
+	const herdr = createHerdrMirror({ instanceId });
 	const activityOf = (runId: string): string | undefined => progress.activityOf(runId);
 	const status = createBackgroundStatus(registry, { activityOf });
 	const sink: BackgroundLifecycleSink = {

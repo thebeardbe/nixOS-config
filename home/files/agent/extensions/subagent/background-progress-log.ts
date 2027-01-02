@@ -1,12 +1,11 @@
 /**
- * Per-run JSONL progress log under /tmp/pi-subagents/<runId>.jsonl.
+ * Per-run JSONL progress log under /tmp/pi-subagents/<instanceId>-<runId>.jsonl.
  * Synchronous, best-effort writes; the first failure warns once and disables
  * further writes. Past MAX_PROGRESS_LOG_LINES the log is atomically rewritten
  * to the start line plus the most recent PROGRESS_LOG_KEEP_LINES lines.
  */
 
 import * as fs from "node:fs";
-import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import {
 	createProgressTracker,
@@ -14,14 +13,19 @@ import {
 	type ProgressEvent,
 	type ProgressTrackerState,
 } from "./background-progress.ts";
+import {
+	PROGRESS_LOG_DIR,
+	PROGRESS_LOG_ID_PATTERN,
+	cleanupOldProgressLogs,
+	progressLogPath,
+} from "./background-progress-path.ts";
 
-export const PROGRESS_LOG_DIR = "/tmp/pi-subagents";
+export { PROGRESS_LOG_DIR, PROGRESS_LOG_ID_PATTERN, cleanupOldProgressLogs, progressLogPath };
 export const MAX_PROGRESS_LOG_LINES = 800;
 export const PROGRESS_LOG_KEEP_LINES = 400;
-const PROGRESS_LOG_EXTENSION = ".jsonl";
-const PROGRESS_LOG_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 export interface ProgressLogStart {
+	instanceId: string;
 	runId: string;
 	mode: string;
 	agents: string[];
@@ -37,6 +41,7 @@ export interface ProgressLog {
 
 export interface ParsedProgressLog {
 	runId: string;
+	instanceId?: string;
 	mode: string;
 	agents: string[];
 	cwd: string;
@@ -49,6 +54,7 @@ export interface ParsedProgressLog {
 
 interface StartRecord {
 	runId: string;
+	instanceId?: string;
 	mode: string;
 	agents: string[];
 	cwd: string;
@@ -69,10 +75,6 @@ export interface IncrementalProgressLogReader {
 	read(): ProgressLogRead;
 }
 
-export function progressLogPath(runId: string): string {
-	return path.join(PROGRESS_LOG_DIR, `${runId}${PROGRESS_LOG_EXTENSION}`);
-}
-
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
@@ -91,8 +93,9 @@ function parseJsonLine(line: string): Record<string, unknown> | undefined {
 }
 
 function parseStartRecord(record: Record<string, unknown>): StartRecord | undefined {
-	const { runId, mode, agents, cwd, startedAt } = record;
+	const { instanceId, runId, mode, agents, cwd, startedAt } = record;
 	if (
+		(instanceId !== undefined && typeof instanceId !== "string") ||
 		typeof runId !== "string" ||
 		typeof mode !== "string" ||
 		!Array.isArray(agents) ||
@@ -103,7 +106,7 @@ function parseStartRecord(record: Record<string, unknown>): StartRecord | undefi
 		return undefined;
 	}
 	return {
-		runId,
+		runId, ...(typeof instanceId === "string" ? { instanceId } : {}),
 		mode,
 		agents: [...agents] as string[],
 		cwd: typeof cwd === "string" ? cwd : "",
@@ -184,10 +187,10 @@ export function createProgressLogParser(): ProgressLogParser {
 			if (!start) return undefined;
 			return {
 				runId: start.runId,
+				...(start.instanceId !== undefined ? { instanceId: start.instanceId } : {}),
 				mode: start.mode,
 				agents: start.agents,
-				cwd: start.cwd,
-				startedAt: start.startedAt,
+				cwd: start.cwd, startedAt: start.startedAt,
 				state: finishedState ?? tracker.state,
 				...(finishedAt !== undefined ? { finishedAt } : {}),
 				entries: tracker.entries,
@@ -295,9 +298,10 @@ export function createProgressLog(
 	start: ProgressLogStart,
 	warn: (message: string) => void,
 ): ProgressLog {
-	const filePath = progressLogPath(start.runId);
+	const filePath = progressLogPath(start.instanceId, start.runId);
 	const startLine = JSON.stringify({
 		runId: start.runId,
+		instanceId: start.instanceId,
 		mode: start.mode,
 		agents: start.agents,
 		cwd: start.cwd,
@@ -370,23 +374,4 @@ export function createProgressLog(
 		appendEvent: (event, timestamp) => writeLine({ ...event, timestamp }),
 		finish: (state, finishedAt) => writeLine({ state, finishedAt }),
 	};
-}
-
-export function cleanupOldProgressLogs(now = Date.now()): void {
-	let names: string[];
-	try {
-		names = fs.readdirSync(PROGRESS_LOG_DIR);
-	} catch {
-		return;
-	}
-	for (const name of names) {
-		if (!name.endsWith(PROGRESS_LOG_EXTENSION)) continue;
-		const filePath = path.join(PROGRESS_LOG_DIR, name);
-		try {
-			const stat = fs.statSync(filePath);
-			if (now - stat.mtimeMs > PROGRESS_LOG_RETENTION_MS) fs.unlinkSync(filePath);
-		} catch {
-			// Cleanup is best effort by contract; a missing or locked old log is skipped.
-		}
-	}
 }

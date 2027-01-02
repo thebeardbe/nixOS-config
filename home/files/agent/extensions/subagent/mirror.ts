@@ -13,6 +13,7 @@ import {
 	wrapText,
 } from "./background-progress.ts";
 import {
+	PROGRESS_LOG_ID_PATTERN,
 	createIncrementalProgressLogReader,
 	parseProgressLog,
 	progressLogPath,
@@ -34,8 +35,7 @@ const CLEAR_SCREEN_HOME = "\x1b[2J\x1b[H";
 const EXIT_FAILURE = 1;
 const EXIT_SUCCESS = 0;
 const MIRROR_APP = "pi-subagent";
-const USAGE = "usage: mirror.ts <runId>\n";
-const RUN_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+const USAGE = "usage: mirror.ts <instanceId> <runId>\n";
 export const MIRROR_MAX_MS_ENV = "SUBAGENTS_MIRROR_MAX_MS";
 export const MIRROR_STALL_MS_ENV = "SUBAGENTS_MIRROR_STALL_MS";
 export const DEFAULT_MIRROR_MAX_MS = 2 * 60 * 60 * 1_000;
@@ -113,19 +113,25 @@ function statusMessageFor(runId: string, agents: readonly string[]): string {
 }
 
 function main(): void {
-	const runId = process.argv[2];
-	if (!runId) {
+	const instanceId = process.argv[2];
+	const runId = process.argv[3];
+	if (!instanceId || !runId) {
 		process.stderr.write(USAGE);
 		process.exitCode = EXIT_FAILURE;
 		return;
 	}
-	if (!RUN_ID_PATTERN.test(runId)) {
+	if (!PROGRESS_LOG_ID_PATTERN.test(instanceId)) {
+		process.stderr.write(`mirror.ts: invalid instanceId (expected [A-Za-z0-9_-]+)\n${USAGE}`);
+		process.exitCode = EXIT_FAILURE;
+		return;
+	}
+	if (!PROGRESS_LOG_ID_PATTERN.test(runId)) {
 		process.stderr.write(`mirror.ts: invalid runId (expected [A-Za-z0-9_-]+)\n${USAGE}`);
 		process.exitCode = EXIT_FAILURE;
 		return;
 	}
 
-	const logPath = progressLogPath(runId);
+	const logPath = progressLogPath(instanceId, runId);
 	const reader = createIncrementalProgressLogReader(logPath);
 	const timeouts = resolveMirrorTimeouts();
 	const startedAt = Date.now();
@@ -245,6 +251,14 @@ function main(): void {
 				renderWaiting(now);
 				lastDrawAt = now;
 			}
+			return;
+		}
+		if (parsed.runId !== runId) {
+			failWait(`progress log belongs to run ${parsed.runId}, not ${runId}`);
+			return;
+		}
+		if (parsed.instanceId !== undefined && parsed.instanceId !== instanceId) {
+			failWait(`progress log belongs to instance ${parsed.instanceId}, not ${instanceId}`);
 			return;
 		}
 		if (parsed.state === "running") setWorking(parsed.agents);

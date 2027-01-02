@@ -17,22 +17,22 @@ const AGENT_ROOT = resolveAgentRoot(
 );
 
 globalThis.__progressRuntimeLog = {
-  logs: new Map(),
+  logs: [],
   cleanups: [],
 };
 
 const STUB_LOG = String.raw`
 export const PROGRESS_LOG_DIR = "/tmp/pi-subagents";
 
-export function progressLogPath(runId) {
-  return "/tmp/pi-subagents/" + runId + ".jsonl";
+export function progressLogPath(instanceId, runId) {
+  return "/tmp/pi-subagents/" + instanceId + "-" + runId + ".jsonl";
 }
 
 export function createProgressLog(start) {
-  const state = { start, events: [], finishes: [] };
-  globalThis.__progressRuntimeLog.logs.set(start.runId, state);
+  const state = { start, events: [], finishes: [], path: progressLogPath(start.instanceId, start.runId) };
+  globalThis.__progressRuntimeLog.logs.push(state);
   return {
-    path: progressLogPath(start.runId),
+    path: state.path,
     appendEvent(event, timestamp) {
       state.events.push({ event, timestamp });
     },
@@ -66,20 +66,68 @@ registerHooks({
   },
 });
 
-const { createBackgroundProgressRuntime } = await import(
+const { createBackgroundProgressRuntime, createInstanceId } = await import(
   pathToFileURL(path.join(AGENT_ROOT, "extensions", "subagent", "background-progress-runtime.ts")).href
 );
 
 const logState = globalThis.__progressRuntimeLog;
 
 beforeEach(() => {
-  logState.logs.clear();
+  logState.logs.length = 0;
   logState.cleanups.length = 0;
 });
 
 after(() => {
-  logState.logs.clear();
+  logState.logs.length = 0;
   logState.cleanups.length = 0;
+});
+
+const makeRuntime = (options = {}) =>
+  createBackgroundProgressRuntime({ instanceId: "inst-test", ...options });
+
+const logFor = (runId, instanceId) => {
+  const matches = logState.logs.filter(
+    (entry) =>
+      entry.start.runId === runId &&
+      (instanceId === undefined || entry.start.instanceId === instanceId),
+  );
+  assert.equal(matches.length, 1, `expected one log for ${runId}`);
+  return matches[0];
+};
+
+describe("progress runtime instanceId requirement", () => {
+  it("requires a non-empty instanceId option", () => {
+    for (const options of [undefined, {}, { instanceId: "" }, { instanceId: undefined }]) {
+      const invoke =
+        options === undefined
+          ? () => createBackgroundProgressRuntime()
+          : () => createBackgroundProgressRuntime(options);
+      assert.throws(invoke, /createBackgroundProgressRuntime requires the "instanceId" option/);
+    }
+  });
+});
+
+describe("instance id generation", () => {
+  it("is lowercase alnum and starts with the pid base36 component", () => {
+    const pidPart = process.pid.toString(36);
+    const id = createInstanceId();
+    assert.match(id, /^[a-z0-9]+$/);
+    assert.equal(id.startsWith(pidPart), true);
+    const suffix = id.slice(pidPart.length);
+    assert.match(suffix, /^[0-9a-f]+$/);
+    assert.ok(suffix.length > 0, "expected a random hex suffix");
+  });
+
+  it("uses a different random part between calls", () => {
+    const pidPart = process.pid.toString(36);
+    const ids = Array.from({ length: 8 }, () => createInstanceId());
+    assert.equal(new Set(ids).size, ids.length);
+    for (const id of ids) {
+      assert.match(id, /^[a-z0-9]+$/);
+      assert.equal(id.startsWith(pidPart), true);
+      assert.match(id.slice(pidPart.length), /^[0-9a-f]+$/);
+    }
+  });
 });
 
 function makeRun(id, overrides = {}) {
@@ -98,7 +146,7 @@ function makeRun(id, overrides = {}) {
 
 describe("progress runtime start and record", () => {
   it("start creates a running tracker, starts the log and notifies listeners", () => {
-    const runtime = createBackgroundProgressRuntime();
+    const runtime = makeRuntime();
     const calls = [];
     runtime.subscribe("bg-1", () => calls.push("notified"));
 
@@ -112,8 +160,10 @@ describe("progress runtime start and record", () => {
     assert.deepEqual(tracker.entries, [{ kind: "state", text: "started" }]);
     assert.equal(runtime.activityOf("bg-1"), "writing response");
 
-    const logged = logState.logs.get("bg-1");
+    const logged = logFor("bg-1", "inst-test");
+    assert.equal(logged.path, "/tmp/pi-subagents/inst-test-bg-1.jsonl");
     assert.deepEqual(logged.start, {
+      instanceId: "inst-test",
       runId: "bg-1",
       mode: "single",
       agents: ["scout"],
@@ -126,7 +176,7 @@ describe("progress runtime start and record", () => {
 
   it("record appends to tracker and log with the injected clock and notifies", () => {
     let now = 5_000;
-    const runtime = createBackgroundProgressRuntime({ clock: () => now });
+    const runtime = makeRuntime({ clock: () => now });
     const calls = [];
     runtime.start(makeRun("bg-1"), "/work", () => assert.fail("unexpected warning"));
     runtime.subscribe("bg-1", () => calls.push(now));
@@ -142,7 +192,7 @@ describe("progress runtime start and record", () => {
     assert.equal(runtime.activityOf("bg-1"), "writing response");
     assert.deepEqual(calls, [5_000, 6_000]);
 
-    const logged = logState.logs.get("bg-1");
+    const logged = logFor("bg-1");
     assert.deepEqual(logged.events, [
       {
         event: { type: "tool_start", tool: "bash", summary: "bash: sleep 1" },
@@ -156,18 +206,18 @@ describe("progress runtime start and record", () => {
   });
 
   it("record ignores unknown runs without notifying or writing", () => {
-    const runtime = createBackgroundProgressRuntime();
+    const runtime = makeRuntime();
     const calls = [];
     runtime.subscribe("bg-unknown", () => calls.push("notified"));
     runtime.record("bg-unknown", { type: "assistant_text", text: "hello" });
     assert.deepEqual(calls, []);
     assert.equal(runtime.getTracker("bg-unknown"), undefined);
     assert.equal(runtime.activityOf("bg-unknown"), undefined);
-    assert.equal(logState.logs.size, 0);
+    assert.equal(logState.logs.length, 0);
   });
 
   it("honours maxEntries when tracking progress", () => {
-    const runtime = createBackgroundProgressRuntime({ maxEntries: 2 });
+    const runtime = makeRuntime({ maxEntries: 2 });
     runtime.start(makeRun("bg-1"), "/work", () => assert.fail("unexpected warning"));
     for (const text of ["a", "b", "c"]) {
       runtime.record("bg-1", { type: "assistant_text", text });
@@ -176,17 +226,68 @@ describe("progress runtime start and record", () => {
   });
 });
 
+describe("progress runtime cross-instance collision regression", () => {
+  it("keeps logs, trackers and listeners isolated for two runtimes sharing one runId", () => {
+    const runtimeA = makeRuntime({ instanceId: "inst-a" });
+    const runtimeB = makeRuntime({ instanceId: "inst-b" });
+    runtimeA.start(makeRun("bg-1", { startedAt: 1_000 }), "/work/a", () =>
+      assert.fail("unexpected warning"),
+    );
+    runtimeB.start(makeRun("bg-1", { startedAt: 2_000 }), "/work/b", () =>
+      assert.fail("unexpected warning"),
+    );
+
+    assert.equal(logState.logs.length, 2);
+    const logA = logFor("bg-1", "inst-a");
+    const logB = logFor("bg-1", "inst-b");
+    assert.notEqual(logA.path, logB.path);
+    assert.equal(logA.path, "/tmp/pi-subagents/inst-a-bg-1.jsonl");
+    assert.equal(logB.path, "/tmp/pi-subagents/inst-b-bg-1.jsonl");
+    assert.equal(logA.start.cwd, "/work/a");
+    assert.equal(logB.start.cwd, "/work/b");
+    assert.notEqual(runtimeA.getTracker("bg-1"), runtimeB.getTracker("bg-1"));
+
+    const callsA = [];
+    const callsB = [];
+    runtimeA.subscribe("bg-1", () => callsA.push("a"));
+    runtimeB.subscribe("bg-1", () => callsB.push("b"));
+
+    runtimeA.record("bg-1", { type: "assistant_text", text: "only-a" });
+    assert.deepEqual(logA.events.map((entry) => entry.event.text), ["only-a"]);
+    assert.deepEqual(logB.events, []);
+    assert.deepEqual(callsA, ["a"]);
+    assert.deepEqual(callsB, []);
+    assert.deepEqual(
+      runtimeB.getTracker("bg-1").entries.map((entry) => entry.text),
+      ["started"],
+    );
+
+    runtimeA.finish("bg-1", "completed", undefined, 3_000);
+    assert.equal(logA.finishes.length, 1);
+    assert.equal(logB.finishes.length, 0);
+    assert.equal(runtimeA.getTracker("bg-1").state, "completed");
+    assert.equal(runtimeB.getTracker("bg-1").state, "running");
+    assert.deepEqual(callsA, ["a", "a"]);
+    assert.deepEqual(callsB, []);
+
+    runtimeB.record("bg-1", { type: "assistant_text", text: "only-b" });
+    assert.deepEqual(logA.events.map((entry) => entry.event.text), ["only-a"]);
+    assert.deepEqual(logB.events.map((entry) => entry.event.text), ["only-b"]);
+    assert.deepEqual(callsB, ["b"]);
+  });
+});
+
 describe("progress runtime finish and lookup", () => {
   it("finish updates the tracker, logs the finish once and notifies", () => {
     let now = 8_000;
-    const runtime = createBackgroundProgressRuntime({ clock: () => now });
+    const runtime = makeRuntime({ clock: () => now });
     runtime.start(makeRun("bg-1"), "/work", () => assert.fail("unexpected warning"));
     const calls = [];
     runtime.subscribe("bg-1", () => calls.push(now));
 
     runtime.finish("bg-1", "running");
     assert.equal(runtime.getTracker("bg-1").state, "running");
-    assert.equal(logState.logs.get("bg-1").finishes.length, 0);
+    assert.equal(logFor("bg-1").finishes.length, 0);
     assert.deepEqual(calls, []);
 
     runtime.finish("bg-1", "completed", "ok");
@@ -194,21 +295,21 @@ describe("progress runtime finish and lookup", () => {
     assert.equal(tracker.state, "completed");
     assert.equal(runtime.activityOf("bg-1"), undefined);
     assert.deepEqual(tracker.entries.at(-1), { kind: "state", text: "completed: ok" });
-    assert.deepEqual(logState.logs.get("bg-1").finishes, [
+    assert.deepEqual(logFor("bg-1").finishes, [
       { state: "completed", finishedAt: 8_000 },
     ]);
     assert.deepEqual(calls, [8_000]);
 
     runtime.finish("bg-1", "failed", undefined, 9_000);
     assert.equal(tracker.state, "completed", "a repeated finish must not change state");
-    assert.equal(logState.logs.get("bg-1").finishes.length, 1, "log is closed after the first finish");
+    assert.equal(logFor("bg-1").finishes.length, 1, "log is closed after the first finish");
   });
 
   it("finish uses an explicit timestamp when provided and notifies for unknown runs", () => {
-    const runtime = createBackgroundProgressRuntime({ clock: () => 111 });
+    const runtime = makeRuntime({ clock: () => 111 });
     runtime.start(makeRun("bg-1"), "/work", () => assert.fail("unexpected warning"));
     runtime.finish("bg-1", "cancelled", undefined, 999);
-    assert.deepEqual(logState.logs.get("bg-1").finishes, [
+    assert.deepEqual(logFor("bg-1").finishes, [
       { state: "cancelled", finishedAt: 999 },
     ]);
     const calls = [];
@@ -220,7 +321,7 @@ describe("progress runtime finish and lookup", () => {
 
 describe("progress runtime listeners, prune and cleanup", () => {
   it("notifies only listeners of the matching run and honours unsubscribes", () => {
-    const runtime = createBackgroundProgressRuntime();
+    const runtime = makeRuntime();
     runtime.start(makeRun("bg-1"), "/work", () => assert.fail("unexpected warning"));
     runtime.start(makeRun("bg-2"), "/work", () => assert.fail("unexpected warning"));
     const calls = [];
@@ -248,7 +349,7 @@ describe("progress runtime listeners, prune and cleanup", () => {
   });
 
   it("prune removes trackers and listeners for unknown runs and keeps valid ones", () => {
-    const runtime = createBackgroundProgressRuntime();
+    const runtime = makeRuntime();
     runtime.start(makeRun("bg-1"), "/work", () => assert.fail("unexpected warning"));
     runtime.start(makeRun("bg-2"), "/work", () => assert.fail("unexpected warning"));
     const calls = [];
@@ -272,7 +373,7 @@ describe("progress runtime listeners, prune and cleanup", () => {
   });
 
   it("prune after finish removes the tracker and keeps finished activity undefined", () => {
-    const runtime = createBackgroundProgressRuntime();
+    const runtime = makeRuntime();
     runtime.start(makeRun("bg-1"), "/work", () => assert.fail("unexpected warning"));
     runtime.finish("bg-1", "failed", "1/1 failed", 2_000);
     assert.equal(runtime.activityOf("bg-1"), undefined);
@@ -281,7 +382,7 @@ describe("progress runtime listeners, prune and cleanup", () => {
   });
 
   it("cleanup forwards the provided now or the injected clock", () => {
-    const runtime = createBackgroundProgressRuntime({ clock: () => 12_345 });
+    const runtime = makeRuntime({ clock: () => 12_345 });
     runtime.cleanup();
     runtime.cleanup(99);
     assert.deepEqual(logState.cleanups, [12_345, 99]);

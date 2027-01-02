@@ -37,6 +37,8 @@ globalThis.__piSubagentWiring = {
   agentDir,
   herdrAddress: undefined,
   herdrWarn: undefined,
+  herdrInstanceId: undefined,
+  progressLogStarts: [],
   runHandler: async () => {
     throw new Error("test did not install a run handler");
   },
@@ -82,7 +84,8 @@ export async function runSingleAgent(...args) {
 `;
 
 const STUB_HERDR = `
-export function createHerdrMirror() {
+export function createHerdrMirror(options = {}) {
+  globalThis.__piSubagentWiring.herdrInstanceId = options.instanceId;
   return {
     launch(request) {
       const address = globalThis.__piSubagentWiring.herdrAddress;
@@ -97,9 +100,16 @@ export function createHerdrMirror() {
 
 const STUB_PROGRESS_LOG = `
 export const PROGRESS_LOG_DIR = "/tmp/pi-subagents";
-export function progressLogPath(runId) { return "/tmp/pi-subagents/" + runId + ".jsonl"; }
-export function createProgressLog() {
-  return { path: "/tmp/pi-subagents/stub.jsonl", appendEvent() {}, finish() {} };
+export function progressLogPath(instanceId, runId) {
+  return "/tmp/pi-subagents/" + instanceId + "-" + runId + ".jsonl";
+}
+export function createProgressLog(start) {
+  globalThis.__piSubagentWiring.progressLogStarts.push(start);
+  return {
+    path: progressLogPath(start.instanceId, start.runId),
+    appendEvent() {},
+    finish() {},
+  };
 }
 export function cleanupOldProgressLogs() {}
 `;
@@ -191,6 +201,8 @@ const { default: registerSubagentExtension } = await import(pathToFileURL(INDEX_
 beforeEach(() => {
   globalThis.__piSubagentWiring.herdrAddress = undefined;
   globalThis.__piSubagentWiring.herdrWarn = undefined;
+  globalThis.__piSubagentWiring.herdrInstanceId = undefined;
+  globalThis.__piSubagentWiring.progressLogStarts.length = 0;
 });
 
 const ZERO_USAGE = {
@@ -619,6 +631,30 @@ describe("background extension wiring", () => {
     );
     assert.match(print.notifications[0].text, /started/);
     assert.match(print.notifications[0].text, /read: src\/a\.ts/);
+
+    release();
+    await delay(0);
+    shutdownHandlers(pi);
+  });
+
+  it("passes one per-process instanceId to the progress runtime and herdr controller", async () => {
+    const pi = makeFakePi();
+    registerBackgroundTools(pi);
+    const release = deferredRun("instance output");
+    const { ctx } = makeCtx();
+    await pi.tools
+      .get("subagent_start")
+      .execute("call-1", { agent: "scout", task: "look" }, undefined, undefined, ctx);
+
+    const instanceId = globalThis.__piSubagentWiring.herdrInstanceId;
+    assert.equal(typeof instanceId, "string");
+    assert.match(instanceId, /^[a-z0-9]+$/);
+    assert.equal(instanceId.startsWith(process.pid.toString(36)), true);
+
+    assert.equal(globalThis.__piSubagentWiring.progressLogStarts.length, 1);
+    const start = globalThis.__piSubagentWiring.progressLogStarts[0];
+    assert.equal(start.instanceId, instanceId);
+    assert.equal(start.runId, "bg-1");
 
     release();
     await delay(0);
