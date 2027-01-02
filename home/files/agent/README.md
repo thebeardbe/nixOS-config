@@ -25,6 +25,39 @@ applied.
 Do not edit the live copies under `~/.pi/agent/` directly. They are symlinks
 into the Nix store, and the next rebuild overwrites any local change.
 
+## Extensions
+
+Local extensions live in `extensions/` and are linked into `~/.pi/agent/extensions/`.
+
+- `deepseek-balance.ts` - shows the DeepSeek API balance in the footer while a
+  provider whose name starts with `deepseek` is active, and registers `/balance`
+  for an on-demand report from any provider. The footer reads
+  `deepseek ¥110.00 (granted ¥10.00 + topped up ¥100.00)` per currency, joined
+  by ` | ` for multiple currencies; when the account is unavailable it says
+  `unavailable`, and errors read `deepseek balance: unavailable (<reason>)` or
+  `deepseek: no API key`. `DEEPSEEK_BALANCE=off` (also `0` or `false`) disables
+  it; `DEEPSEEK_BALANCE_INTERVAL_MS` overrides the refresh interval (default
+  `300000`, minimum `30000`).
+
+  The footer appends a DeepSeek peak/off-peak indicator, e.g.
+  ` | peak (2x, until 10:00 UTC)`, ` | off-peak (peak at 01:00 UTC, in 2h 15m)`,
+  ` | off-peak (weekend)` or ` | off-peak (holiday)`. Peak hours are
+  `01:00-04:00` and `06:00-10:00` UTC on Beijing Monday-Friday (`09:00-12:00`
+  and `14:00-18:00` Beijing dates), excluding Chinese public holidays; all
+  other times are off-peak at half the peak rate. `/balance` adds the current period,
+  multiplier, next change, schedule and bundled holiday years. A local 30s
+  ticker (unref'd, cleared on provider switch and shutdown) repaints the footer
+  at window boundaries without fetching the balance, which keeps its own
+  refresh interval.
+
+  Chinese public holiday ranges (inclusive Beijing dates) are bundled from the
+  official State Council notices for 2026 (Jan 1-3, Feb 15-23, Apr 4-6,
+  May 1-5, Jun 19-21, Sep 25-27, Oct 1-7) and 2027 (Jan 1-3, Feb 5-13, Apr 3-5,
+  May 1-5, Jun 9, Sep 15, Oct 1-7). Add the next year's official dates to
+  `BUNDLED_HOLIDAYS` in `extensions/lib/deepseek-balance.ts` before it starts;
+  for an unbundled year the indicator and `/balance` note that holidays are not
+  bundled and treat them as normal weekdays.
+
 ## Agents
 
 Subagents live in `agents/`. Start them in the background with
