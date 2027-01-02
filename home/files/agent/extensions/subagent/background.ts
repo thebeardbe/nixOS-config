@@ -1,19 +1,16 @@
 /**
- * Background (non-blocking) subagent tools: start, status, wait, cancel.
- * A finished run emits `subagent:completed` and sends a follow-up message
- * unless a `subagent_wait` waiter receives the result directly.
+ * Background (non-blocking) subagent tools: start, status, cancel.
+ * A finished run emits `subagent:completed` and always sends a follow-up
+ * message.
  */
 
 import * as path from "node:path";
 import { type AgentScope, discoverAgents } from "./agents.ts";
 import {
 	backgroundToolResult as toolResult,
-	clampTimeout,
-	detailsForIds,
 	emptyRunDetails,
 	knownIdsText,
 	runDetails,
-	summarizeRun,
 	type BackgroundRunDetails,
 } from "./background-helpers.ts";
 import { registerSubagentsCommand } from "./background-command.ts";
@@ -37,7 +34,6 @@ import {
 	SubagentCancelParams,
 	SubagentStartParams,
 	SubagentStatusParams,
-	SubagentWaitParams,
 } from "./params.ts";
 import { isFailedResult, type SingleResult } from "./results.ts";
 import type { DispatchDefaults } from "./run.ts";
@@ -113,7 +109,7 @@ export function registerBackgroundTools(pi: ExtensionAPI): void {
 			"Start specialized subagents in the background and return immediately with a run id.",
 			"Modes: single (agent + task) or parallel (tasks array). No chain mode.",
 			"When a run finishes its result is delivered automatically as a follow-up message headed with the run id, agent and outcome.",
-			"After subagent_start, end your turn: do NOT call subagent_wait and do NOT poll subagent_status; the completion message wakes you.",
+			"After subagent_start, end your turn and read the result from the completion follow-up message; never poll subagent_status (no waiting tool exists; do not try to block the turn).",
 			"Use subagent_cancel to stop a running run.",
 			`Default agent scope is "user" (from ${path.join(getAgentDir(), "agents")}).`,
 			`To enable project-local agents in ${CONFIG_DIR_NAME}/agents, set agentScope: "both" (or "project").`,
@@ -229,7 +225,7 @@ export function registerBackgroundTools(pi: ExtensionAPI): void {
 		name: "subagent_status",
 		label: "Background Subagent Status",
 		description:
-			"Show background subagent runs with a single on-demand check, not polling. Omit runId for one line per run (running first, then finished newest first); pass runId for one run.",
+			"Show background subagent runs with a single on-demand check, not polling or a polling loop; results arrive automatically as follow-up messages. Omit runId for one line per run (running first, then finished newest first); pass runId for one run.",
 		parameters: SubagentStatusParams,
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -247,66 +243,6 @@ export function registerBackgroundTools(pi: ExtensionAPI): void {
 				return toolResult(registry.formatStatusFor(params.runId, now, activityOf) ?? "", runDetails(run));
 			}
 			return toolResult(registry.formatStatus(now, activityOf), emptyRunDetails(undefined));
-		},
-	});
-
-	pi.registerTool({
-		name: "subagent_wait",
-		label: "Wait for Background Subagent",
-		description:
-			"Deliberately block this turn until a background subagent run finishes (or every active run when runId is omitted; for example scripted sequencing). Returns the same summary text as the foreground subagent tool. After a normal subagent_start this duplicates the automatic follow-up delivery.",
-		parameters: SubagentWaitParams,
-
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			status.captureContext(ctx);
-			if (params.runId !== undefined) {
-				if (!registry.get(params.runId)) {
-					return toolResult(
-						`Unknown run id: ${params.runId}. Known ids: ${knownIdsText(registry)}`,
-						emptyRunDetails(params.runId),
-						true,
-					);
-				}
-			}
-
-			const waitedIds =
-				params.runId !== undefined ? [params.runId] : registry.activeRuns().map((run) => run.id);
-			if (waitedIds.length === 0) {
-				return toolResult("No active background runs.", emptyRunDetails(undefined));
-			}
-
-			const timeoutMs = clampTimeout(params.timeoutMs);
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			const waits = waitedIds.map((id) => lifecycle.waitForRun(id));
-			const finished = Promise.all(waits.map((wait) => wait.promise)).then(() => "finished" as const);
-			const timeout = new Promise<"timeout">((resolve) => {
-				timer = setTimeout(() => resolve("timeout"), timeoutMs);
-			});
-			const outcome = await Promise.race([finished, timeout]);
-			if (timer) clearTimeout(timer);
-
-			if (outcome === "timeout") {
-				for (const wait of waits) wait.dispose();
-				const stillRunning = waitedIds.filter((id) => registry.get(id)?.state === "running");
-				if (stillRunning.length > 0) {
-					return toolResult(
-						`Timed out after ${timeoutMs}ms. Still running: ${stillRunning.join(", ")}`,
-						detailsForIds(registry, waitedIds),
-					);
-				}
-			}
-
-			const runs = waitedIds
-				.map((id) => registry.get(id))
-				.filter((run): run is BackgroundRun => run !== undefined);
-			const blocks = runs.map((run) =>
-				runs.length === 1 ? summarizeRun(run) : `### ${run.id} (${run.mode})\n\n${summarizeRun(run)}`,
-			);
-			const text = blocks.join("\n\n---\n\n") || "No background run results.";
-			const isError = runs.some(
-				(run) => run.state === "failed" || run.results.some((result) => isFailedResult(result)),
-			);
-			return toolResult(text, detailsForIds(registry, waitedIds), isError);
 		},
 	});
 

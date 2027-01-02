@@ -557,130 +557,8 @@ describe("requestCancel", () => {
   });
 });
 
-describe("waitForRun", () => {
-  it("resolves immediately for an unknown run", async () => {
-    const { lifecycle } = setup();
-    const handle = lifecycle.waitForRun("bg-404");
-    await handle.promise;
-    handle.dispose();
-  });
-
-  it("resolves immediately for an already finished run", async () => {
-    const { lifecycle } = setup();
-    const started = startRun(lifecycle);
-    lifecycle.recordOutcome(started.run.id, { state: "completed", results: [makeResult()] });
-    const handle = lifecycle.waitForRun(started.run.id);
-    await handle.promise;
-    handle.dispose();
-    handle.dispose();
-  });
-
-  it("stays pending while the run is running and resolves when it finishes", async () => {
-    const { lifecycle } = setup();
-    const started = startRun(lifecycle);
-    const handle = lifecycle.waitForRun(started.run.id);
-    let resolved = false;
-    handle.promise.then(() => {
-      resolved = true;
-    });
-    await flush();
-    assert.equal(resolved, false);
-
-    lifecycle.recordOutcome(started.run.id, { state: "completed", results: [makeResult()] });
-    await handle.promise;
-    await flush();
-    assert.equal(resolved, true);
-    handle.dispose();
-  });
-
-  it("resolves when the run is cancelled", async () => {
-    const { lifecycle, registry } = setup();
-    const started = startRun(lifecycle);
-    const handle = lifecycle.waitForRun(started.run.id);
-    lifecycle.requestCancel(started.run.id);
-    lifecycle.recordOutcome(started.run.id, { state: "cancelled" });
-    await handle.promise;
-    assert.equal(registry.get("bg-1").state, "cancelled");
-  });
-
-  it("dispose removes only its own registration so a concurrent waiter still resolves", async () => {
-    const { lifecycle } = setup();
-    const started = startRun(lifecycle);
-    const first = lifecycle.waitForRun(started.run.id);
-    const second = lifecycle.waitForRun(started.run.id);
-    let firstResolved = false;
-    let secondResolved = false;
-    first.promise.then(() => {
-      firstResolved = true;
-    });
-    second.promise.then(() => {
-      secondResolved = true;
-    });
-
-    first.dispose();
-    await flush();
-    assert.equal(firstResolved, false);
-
-    lifecycle.recordOutcome(started.run.id, { state: "completed", results: [makeResult()] });
-    await second.promise;
-    await flush();
-    assert.equal(secondResolved, true);
-    assert.equal(firstResolved, false, "a disposed waiter must stay unresolved");
-    first.dispose();
-  });
-
-  it("dispose after resolve is harmless and idempotent", async () => {
-    const { lifecycle } = setup();
-    const started = startRun(lifecycle);
-    const first = lifecycle.waitForRun(started.run.id);
-    const second = lifecycle.waitForRun(started.run.id);
-    lifecycle.recordOutcome(started.run.id, { state: "completed", results: [makeResult()] });
-    await first.promise;
-    await second.promise;
-
-    first.dispose();
-    first.dispose();
-    second.dispose();
-    assert.equal(lifecycle.waitForRun(started.run.id).promise instanceof Promise, true);
-  });
-});
-
-describe("follow-up delivery with waiters", () => {
-  it("emits the completed event but sends no follow-up when a waiter is attached", async () => {
-    const { lifecycle, sink, registry } = setup();
-    const started = startRun(lifecycle);
-    const wait = lifecycle.waitForRun(started.run.id);
-    let resolved = false;
-    wait.promise.then(() => {
-      resolved = true;
-    });
-    const results = [makeResult({ messages: [assistantMessage("waited output")] })];
-
-    const finished = lifecycle.recordOutcome(started.run.id, { state: "completed", results });
-    assert.equal(finished.state, "completed");
-    assert.equal(registry.get("bg-1").state, "completed");
-
-    await wait.promise;
-    await flush();
-    assert.equal(resolved, true, "the attached waiter must resolve");
-    assert.equal(emitCalls(sink).length, 1, "the event is still emitted");
-    assert.equal(emitCalls(sink)[0].eventName, "subagent:completed");
-    assert.deepEqual(emitCalls(sink)[0].payload.results, results);
-    assert.equal(messageCalls(sink).length, 0, "no duplicate follow-up is sent");
-  });
-
-  it("suppresses the follow-up for a cancelled run when a waiter is attached", async () => {
-    const { lifecycle, sink } = setup();
-    const started = startRun(lifecycle);
-    const wait = lifecycle.waitForRun(started.run.id);
-
-    lifecycle.recordOutcome(started.run.id, { state: "cancelled" });
-    await wait.promise;
-    assert.equal(emitCalls(sink).length, 1);
-    assert.equal(messageCalls(sink).length, 0);
-  });
-
-  it("sends the follow-up when there is no waiter", async () => {
+describe("unconditional follow-up delivery", () => {
+  it("sends one follow-up with the event when a run completes", () => {
     const { lifecycle, sink } = setup();
     const started = startRun(lifecycle);
     const results = [makeResult({ messages: [assistantMessage("unattended")] })];
@@ -694,35 +572,10 @@ describe("follow-up delivery with waiters", () => {
     assert.deepEqual(messageCalls(sink)[0].options, FOLLOW_UP_OPTIONS);
   });
 
-  it("sends the follow-up when the waiter was disposed before completion", async () => {
-    const { lifecycle, sink } = setup();
-    const started = startRun(lifecycle);
-    const wait = lifecycle.waitForRun(started.run.id);
-    let resolved = false;
-    wait.promise.then(() => {
-      resolved = true;
-    });
-    wait.dispose();
-
-    const results = [makeResult({ messages: [assistantMessage("after timeout")] })];
-    lifecycle.recordOutcome(started.run.id, { state: "completed", results });
-    await flush();
-
-    assert.equal(resolved, false, "a disposed waiter stays unresolved");
-    assert.equal(emitCalls(sink).length, 1);
-    assert.equal(messageCalls(sink).length, 1);
-    assert.equal(
-      messageCalls(sink)[0].message.content,
-      "Background subagent bg-1 (scout) completed:\n\nafter timeout",
-    );
-  });
-
-  it("suppresses delivery only for the run with a waiter when two runs complete", async () => {
+  it("emits one follow-up per run when two runs complete", () => {
     const { lifecycle, sink } = setup();
     const first = startRun(lifecycle);
     const second = startRun(lifecycle, { agents: ["beta"] });
-    const wait = lifecycle.waitForRun(first.run.id);
-
     lifecycle.recordOutcome(first.run.id, {
       state: "completed",
       results: [makeResult({ messages: [assistantMessage("first")] })],
@@ -731,48 +584,166 @@ describe("follow-up delivery with waiters", () => {
       state: "completed",
       results: [makeResult({ agent: "beta", messages: [assistantMessage("second")] })],
     });
-    await wait.promise;
-    await flush();
-
     assert.equal(emitCalls(sink).length, 2);
     assert.deepEqual(
       emitCalls(sink).map((call) => call.payload.runId),
       ["bg-1", "bg-2"],
     );
-    assert.equal(messageCalls(sink).length, 1);
+    assert.equal(messageCalls(sink).length, 2);
     assert.equal(
       messageCalls(sink)[0].message.content,
+      "Background subagent bg-1 (scout) completed:\n\nfirst",
+    );
+    assert.equal(
+      messageCalls(sink)[1].message.content,
       "Background subagent bg-2 (beta) completed:\n\nsecond",
     );
   });
+
+  it("sends the follow-up for a cancelled run", () => {
+    const { lifecycle, sink } = setup();
+    const started = startRun(lifecycle);
+    lifecycle.recordOutcome(started.run.id, { state: "cancelled" });
+    assert.equal(emitCalls(sink).length, 1);
+    assert.equal(messageCalls(sink).length, 1);
+    assert.equal(
+      messageCalls(sink)[0].message.content,
+      "Background subagent bg-1 (scout) cancelled:\n\nCancelled bg-1",
+    );
+  });
+
+  it("sends the follow-up when cancellation was requested before the run finished", () => {
+    const { lifecycle, sink } = setup();
+    const started = startRun(lifecycle);
+    lifecycle.requestCancel(started.run.id);
+    const results = [makeResult({ messages: [assistantMessage("finished anyway")] })];
+    lifecycle.recordOutcome(started.run.id, { state: "completed", results });
+    assert.equal(emitCalls(sink).length, 1);
+    assert.equal(messageCalls(sink).length, 1);
+    assert.equal(
+      messageCalls(sink)[0].message.content,
+      "Background subagent bg-1 (scout) completed:\n\nfinished anyway",
+    );
+  });
+
+  it("falls back to an unknown agent label in the follow-up header when no agents are named", () => {
+    const { lifecycle, sink } = setup();
+    const started = startRun(lifecycle, { agents: [] });
+    lifecycle.recordOutcome(started.run.id, { state: "completed", results: [makeResult()] });
+    assert.equal(messageCalls(sink).length, 1);
+    assert.equal(
+      messageCalls(sink)[0].message.content,
+      "Background subagent bg-1 (unknown) completed:\n\ndone",
+    );
+  });
+
+  it("sends the follow-up for a failed run", () => {
+    const { lifecycle, sink } = setup();
+    const started = startRun(lifecycle);
+    lifecycle.recordOutcome(started.run.id, { state: "failed", results: [makeFailed()] });
+    assert.equal(emitCalls(sink).length, 1);
+    assert.equal(messageCalls(sink).length, 1);
+    assert.equal(
+      messageCalls(sink)[0].message.content,
+      "Background subagent bg-1 (scout) failed:\n\nAgent failed: boom",
+    );
+    assert.deepEqual(messageCalls(sink)[0].options, FOLLOW_UP_OPTIONS);
+  });
 });
 
-describe("notifyWaiters", () => {
-  it("resolves and clears every waiter without finishing the run", async () => {
+describe("removed waiter API and lifecycle edge cases", () => {
+  it("does not expose the removed waitForRun or notifyWaiters helpers", () => {
+    const { lifecycle } = setup();
+    assert.equal("waitForRun" in lifecycle, false);
+    assert.equal("notifyWaiters" in lifecycle, false);
+  });
+
+  it("exposes exactly the documented lifecycle methods", () => {
+    const { lifecycle } = setup();
+    assert.deepEqual(Object.keys(lifecycle).sort(), [
+      "announce",
+      "getController",
+      "recordOutcome",
+      "registerController",
+      "requestCancel",
+      "shutdown",
+      "start",
+    ]);
+  });
+
+  it("recordOutcome reads the clock once for a failed outcome", () => {
+    const { lifecycle, clockState, sink } = setup({ now: 6_600 });
+    const started = startRun(lifecycle);
+    const finished = lifecycle.recordOutcome(started.run.id, {
+      state: "failed",
+      results: [makeFailed()],
+    });
+    assert.equal(finished.finishedAt, 6_600);
+    assert.equal(clockState.calls, 1);
+    assert.equal(sink.calls.length, 2);
+  });
+
+  it("recordOutcome reads the clock once for a cancelled outcome", () => {
+    const { lifecycle, clockState, sink } = setup({ now: 4_400 });
+    const started = startRun(lifecycle);
+    const finished = lifecycle.recordOutcome(started.run.id, { state: "cancelled" });
+    assert.equal(finished.finishedAt, 4_400);
+    assert.equal(clockState.calls, 1);
+    assert.equal(sink.calls.length, 2);
+  });
+
+  it("announce sends the cancelled follow-up when called directly on a cancelled registry run", () => {
     const { lifecycle, registry, sink } = setup();
     const started = startRun(lifecycle);
-    const first = lifecycle.waitForRun(started.run.id);
-    const second = lifecycle.waitForRun(started.run.id);
-    lifecycle.notifyWaiters(started.run.id);
-    await first.promise;
-    await second.promise;
-    assert.equal(registry.get("bg-1").state, "running");
-    assert.equal(sink.calls.length, 0);
-
-    const third = lifecycle.waitForRun(started.run.id);
-    let thirdResolved = false;
-    third.promise.then(() => {
-      thirdResolved = true;
-    });
-    await flush();
-    assert.equal(thirdResolved, false, "notifyWaiters must clear the registry of waiters");
+    registry.cancel(started.run.id, 5_000);
+    lifecycle.announce(registry.get(started.run.id));
+    assert.equal(emitCalls(sink).length, 1);
+    assert.equal(messageCalls(sink).length, 1);
+    assert.equal(
+      messageCalls(sink)[0].message.content,
+      "Background subagent bg-1 (scout) cancelled:\n\nCancelled bg-1",
+    );
   });
 
-  it("is a harmless no-op for an unknown run", () => {
-    const { lifecycle } = setup();
-    lifecycle.notifyWaiters("bg-404");
+  it("announce sends the failed follow-up when called directly on a failed registry run", () => {
+    const { lifecycle, registry, sink } = setup();
+    const started = startRun(lifecycle);
+    registry.complete(started.run.id, [makeFailed()], 5_000);
+    lifecycle.announce(registry.get(started.run.id));
+    assert.equal(emitCalls(sink).length, 1);
+    assert.equal(messageCalls(sink)[0].message.content, "Background subagent bg-1 (scout) failed:\n\nAgent failed: boom");
+  });
+
+  it("recordOutcome clears the controller for a failed outcome", () => {
+    const { lifecycle, registry } = setup();
+    const started = startRun(lifecycle);
+    assert.ok(lifecycle.getController(started.run.id));
+    lifecycle.recordOutcome(started.run.id, { state: "failed", results: [makeFailed()] });
+    assert.equal(lifecycle.getController(started.run.id), undefined);
+    assert.equal(registry.get(started.run.id).state, "failed");
+  });
+
+  it("requestCancel stays true while the running controller remains attached", () => {
+    const { lifecycle, registry } = setup();
+    const started = startRun(lifecycle);
+    assert.equal(lifecycle.requestCancel(started.run.id), true);
+    assert.equal(lifecycle.requestCancel(started.run.id), true);
+    assert.equal(started.controller.signal.aborted, true);
+    assert.equal(registry.get(started.run.id).state, "running");
+  });
+
+  it("announce is once-only for a cancelled run called directly twice", () => {
+    const { lifecycle, registry, sink } = setup();
+    const started = startRun(lifecycle);
+    registry.cancel(started.run.id, 5_000);
+    const finished = registry.get(started.run.id);
+    lifecycle.announce(finished);
+    lifecycle.announce(finished);
+    assert.equal(emitCalls(sink).length, 1);
+    assert.equal(messageCalls(sink).length, 1);
   });
 });
+
 
 describe("announce", () => {
   it("is a no-op for a running run", () => {
@@ -834,32 +805,6 @@ describe("announce", () => {
     assert.deepEqual(sink.calls[1].options, FOLLOW_UP_OPTIONS);
   });
 
-  it("announce(run, false) emits the event and skips only sendMessage", () => {
-    const { lifecycle, sink, registry } = setup();
-    const started = startRun(lifecycle);
-    const results = [makeResult({ messages: [assistantMessage("silent")] })];
-    registry.complete(started.run.id, results, 2_000);
-
-    lifecycle.announce(registry.get("bg-1"), false);
-    assert.equal(sink.calls.length, 1);
-    assert.deepEqual(sink.calls[0], {
-      type: "emit",
-      eventName: "subagent:completed",
-      payload: {
-        runId: "bg-1",
-        mode: "single",
-        agentScope: "user",
-        projectAgentsDir: null,
-        results,
-      },
-    });
-    assert.equal(messageCalls(sink).length, 0);
-
-    lifecycle.announce(registry.get("bg-1"));
-    assert.equal(emitCalls(sink).length, 1);
-    assert.equal(messageCalls(sink).length, 0, "a later default announce must not bypass once-only delivery");
-  });
-
   it("is suppressed after shutdown", () => {
     const { lifecycle, sink, registry } = setup();
     const started = startRun(lifecycle);
@@ -871,12 +816,10 @@ describe("announce", () => {
 });
 
 describe("shutdown", () => {
-  it("aborts every active run, records them cancelled and resolves their waiters", async () => {
+  it("aborts every active run and records them cancelled", () => {
     const { lifecycle, registry, sink, clockState } = setup({ now: 8_000 });
     const first = startRun(lifecycle, { startedAt: 1_000 });
     const second = startRun(lifecycle, { startedAt: 2_000, agents: ["beta"] });
-    const firstWait = lifecycle.waitForRun(first.run.id);
-    const secondWait = lifecycle.waitForRun(second.run.id);
 
     lifecycle.shutdown();
 
@@ -889,8 +832,6 @@ describe("shutdown", () => {
       assert.deepEqual(run.results, []);
     }
     assert.equal(registry.activeRuns().length, 0);
-    await firstWait.promise;
-    await secondWait.promise;
     assert.equal(sink.calls.length, 0, "shutdown must not announce anything");
   });
 
@@ -916,18 +857,14 @@ describe("shutdown", () => {
     assert.equal(lifecycle.getController(active.run.id), undefined);
   });
 
-  it("clears controllers and waiters", async () => {
-    const { lifecycle } = setup();
+  it("clears controllers", () => {
+    const { lifecycle, registry, sink } = setup();
     const started = startRun(lifecycle);
-    const handle = lifecycle.waitForRun(started.run.id);
+    assert.ok(lifecycle.getController(started.run.id));
     lifecycle.shutdown();
     assert.equal(lifecycle.getController(started.run.id), undefined);
-    await handle.promise;
-
-    const immediate = lifecycle.waitForRun(started.run.id);
-    await immediate.promise;
-    immediate.dispose();
-    lifecycle.notifyWaiters(started.run.id);
+    assert.equal(registry.get(started.run.id).state, "cancelled");
+    assert.equal(sink.calls.length, 0);
   });
 
   it("ignores later recordOutcome calls on runs it already cancelled", () => {

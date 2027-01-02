@@ -3,9 +3,10 @@ description: Have the test-writer add and run tests for a change
 argument-hint: "<what to test>"
 ---
 Start agent `test-writer` in the background with `subagent_start` to add and
-run tests for the following. Read its result from the completion (the follow-up
-message or `subagent_wait` with the run id). The builder must not be involved
-and must not see the tests.
+run tests for the following, then end your turn and read the result from the
+completion follow-up message. Never poll `subagent_status` (no waiting tool
+exists; do not try to block the turn). The builder must not be involved and
+must not see the tests.
 
 Target: $@
 

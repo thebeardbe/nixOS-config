@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 
-import { resolveAgentRoot } from "./agent-root.mjs";
+import { resolveAgentRoot, resolveRepoRoot } from "./agent-root.mjs";
 
 const AGENT_ROOT = resolveAgentRoot([
   "AGENTS.md",
@@ -20,6 +20,8 @@ const normalize = (text) => text.replace(/\s+/g, " ");
 const AGENTS = read("AGENTS.md");
 const README = read("README.md");
 const SUBAGENT_README = read(path.join("extensions", "subagent", "README.md"));
+const REPO_ROOT = resolveRepoRoot();
+const DISPATCH_PROMPTS = ["build", "test", "review", "comment-review"];
 
 function delegationSection() {
   const start = AGENTS.indexOf("### Delegation");
@@ -30,41 +32,65 @@ function delegationSection() {
 }
 
 describe("AGENTS.md delivery wording", () => {
-  it("points to the follow-up message and says to end the turn", () => {
+  it("tells the orchestrator to dispatch with subagent_start and end the turn", () => {
     const section = delegationSection();
-    assert.match(section, /follow-up message that arrives on completion/i);
+    assert.match(section, /start subagents in the background with the `subagent_start` tool/i);
     assert.match(section, /after `subagent_start`, end the turn/i);
+    assert.match(section, /read the result from the completion follow-up message/i);
   });
 
-  it("forbids waiting or polling after a background start", () => {
+  it("forbids polling subagent_status and says no waiting tool exists", () => {
     const section = delegationSection();
-    assert.match(section, /do not call `subagent_wait` or poll `subagent_status`/i);
-    assert.match(section, /use `subagent_wait` only when deliberately blocking/i);
+    assert.match(section, /never poll `subagent_status`/i);
+    assert.match(section, /no waiting tool exists/i);
+    assert.doesNotMatch(section, /subagent_wait/i);
   });
 
-  it("no longer offers subagent_wait as an equal default delivery path", () => {
+  it("no longer offers a waiting tool or an alternative delivery path", () => {
     const section = delegationSection();
-    assert.doesNotMatch(
-      section,
-      /follow-up message headed with the run id, agent and outcome, or `subagent_wait`/i,
-    );
+    assert.doesNotMatch(section, /`subagent_wait`/i);
+    assert.doesNotMatch(section, /deliberately blocking/i);
     assert.doesNotMatch(section, /or `subagent_wait` with the run id/i);
     assert.doesNotMatch(section, /read the result from the completion \(the/i);
   });
 });
 
 describe("top-level README delivery wording", () => {
-  it("matches the follow-up, end-turn and no-polling rules", () => {
+  it("matches the dispatch, end-turn, completion follow-up and no-polling rules", () => {
     const text = normalize(README);
-    assert.match(text, /read the result from the follow-up message that arrives on completion/i);
-    assert.match(text, /after `subagent_start`, end the turn/i);
-    assert.match(text, /do not call `subagent_wait` or poll `subagent_status`/i);
-    assert.match(text, /use `subagent_wait` only when deliberately blocking/i);
-    assert.doesNotMatch(text, /or `subagent_wait` with the run id/i);
+    assert.match(text, /start them in the background with `subagent_start`/i);
+    assert.match(text, /end the turn and read the result from the completion follow-up message/i);
+    assert.match(text, /never poll `subagent_status`/i);
+    assert.match(text, /no waiting tool exists/i);
+    assert.match(text, /do not try to block the turn/i);
+    assert.doesNotMatch(text, /subagent_wait/i);
   });
 });
 
+describe("local prompt delivery wording", () => {
+  for (const name of DISPATCH_PROMPTS) {
+    it(`${name}.md dispatches with subagent_start and forbids polling`, () => {
+      const text = normalize(read(path.join("prompts", `${name}.md`)));
+      assert.match(text, /start agent `[^`]+` in the background with `subagent_start`/i);
+      assert.match(text, /end your turn and read the result from the completion follow-up message/i);
+      assert.match(text, /never poll `subagent_status`/i);
+      assert.match(text, /no waiting tool exists/i);
+      assert.doesNotMatch(text, /subagent_wait/i);
+    });
+  }
+});
+
 describe("extensions/subagent/README.md", () => {
+  it("documents the end-turn, completion follow-up and no-polling contract", () => {
+    const text = normalize(SUBAGENT_README);
+    assert.match(text, /dispatch with `subagent_start`/i);
+    assert.match(text, /end its turn and read the result from the completion follow-up message/i);
+    assert.match(text, /never poll `subagent_status`/i);
+    assert.match(text, /no waiting tool exists/i);
+    assert.match(text, /do not try to block the turn/i);
+    assert.doesNotMatch(text, /subagent_wait/i);
+  });
+
   it("documents the /subagents command", () => {
     const text = normalize(SUBAGENT_README);
     assert.match(text, /`\/subagents` command/i);
@@ -153,5 +179,27 @@ describe("extensions/subagent/README.md", () => {
   it("contains no em-dashes in the user-facing docs", () => {
     assert.equal(SUBAGENT_README.includes("\u2014"), false);
     assert.equal(README.includes("\u2014"), false);
+  });
+});
+
+describe("removed subagent_wait tool", () => {
+  it("is not referenced by any non-test file", () => {
+    const scanRoot = REPO_ROOT === null ? AGENT_ROOT : REPO_ROOT;
+    const needle = Buffer.from("subagent_wait");
+    const skippedDirs = new Set([".git", "node_modules", "tests", "__tests__"]);
+    const offenders = [];
+    const walk = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (!skippedDirs.has(entry.name)) walk(full);
+        } else if (entry.isFile()) {
+          if (/\.(test|spec)\.[cm]?[jt]sx?$/.test(entry.name)) continue;
+          if (fs.readFileSync(full).includes(needle)) offenders.push(full);
+        }
+      }
+    };
+    walk(scanRoot);
+    assert.deepEqual(offenders, [], `non-test files must not reference subagent_wait: ${offenders.join(", ")}`);
   });
 });

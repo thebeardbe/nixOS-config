@@ -48,11 +48,10 @@ Small, unambiguous requests (typo, named rename, a question) do not need a plan.
 
 Implementation, tests and review are separate roles in isolated contexts. Start
 subagents in the background with the `subagent_start` tool instead of doing
-everything in one head, and read the result from the follow-up message that
-arrives on completion; after `subagent_start`, end the turn and do not call
-`subagent_wait` or poll `subagent_status`; use `subagent_wait` only when
-deliberately blocking the same turn. The blocking `subagent` tool stays for
-chain dispatch or when a blocking call is explicitly wanted:
+everything in one head. After `subagent_start`, end the turn and read the result
+from the completion follow-up message. Never poll `subagent_status` (no waiting
+tool exists; do not try to block the turn). The blocking `subagent` tool stays
+for chain dispatch or when a blocking call is explicitly wanted:
 
 - **builder** - production code, build, typecheck, lint. It must never receive
   test code, test names, or test output.

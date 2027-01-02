@@ -1,7 +1,7 @@
 /**
- * Pure lifecycle: state transitions, waiters, announcements and shutdown, with
- * no pi runtime imports or child processes. announce() emits once per finished
- * run; shutdown() suppresses later announcements and cancels active runs.
+ * Pure lifecycle: state transitions, announcements and shutdown, with no pi
+ * runtime imports or child processes. announce() emits once per finished run;
+ * shutdown() suppresses later announcements and cancels active runs.
  */
 
 import type { SubagentCompletedEvent } from "./background-helpers.ts";
@@ -38,11 +38,6 @@ export type BackgroundTerminalOutcome =
 	| { state: "completed" | "failed"; results: SingleResult[] }
 	| { state: "cancelled" };
 
-export interface BackgroundWaitHandle {
-	promise: Promise<void>;
-	dispose(): void;
-}
-
 export type StartBackgroundRunResult =
 	| { ok: true; run: BackgroundRun; controller: AbortController }
 	| { ok: false; reason: string };
@@ -59,16 +54,13 @@ export interface BackgroundLifecycle {
 	getController(runId: string): AbortController | undefined;
 	requestCancel(runId: string): boolean;
 	recordOutcome(runId: string, outcome: BackgroundTerminalOutcome): BackgroundRun | undefined;
-	waitForRun(runId: string): BackgroundWaitHandle;
-	notifyWaiters(runId: string): void;
-	announce(run: BackgroundRun, sendFollowUp?: boolean): void;
+	announce(run: BackgroundRun): void;
 	shutdown(): void;
 }
 
 export function createBackgroundLifecycle(options: BackgroundLifecycleOptions): BackgroundLifecycle {
 	const { sink, clock, registry } = options;
 	const controllers = new Map<string, AbortController>();
-	const waiters = new Map<string, Set<() => void>>();
 	const announced = new Set<string>();
 	let announcing = true;
 
@@ -97,48 +89,7 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions): 
 		return true;
 	};
 
-	const notifyWaiters = (runId: string): void => {
-		const pending = waiters.get(runId);
-		if (!pending) return;
-		waiters.delete(runId);
-		for (const resolve of pending) resolve();
-	};
-
-	const waitForRun = (runId: string): BackgroundWaitHandle => {
-		const run = registry.get(runId);
-		if (!run || run.state !== "running") {
-			return { promise: Promise.resolve(), dispose: () => {} };
-		}
-
-		let resolveWait: () => void = () => {};
-		const promise = new Promise<void>((resolve) => {
-			resolveWait = resolve;
-		});
-		let settled = false;
-		const waiter = (): void => {
-			settled = true;
-			resolveWait();
-		};
-		let pending = waiters.get(runId);
-		if (!pending) {
-			pending = new Set();
-			waiters.set(runId, pending);
-		}
-		pending.add(waiter);
-
-		const dispose = (): void => {
-			if (settled) return;
-			settled = true;
-			const current = waiters.get(runId);
-			if (!current) return;
-			current.delete(waiter);
-			if (current.size === 0) waiters.delete(runId);
-		};
-
-		return { promise, dispose };
-	};
-
-	const announce = (run: BackgroundRun, sendFollowUp = true): void => {
+	const announce = (run: BackgroundRun): void => {
 		if (!announcing || run.state === "running" || announced.has(run.id)) return;
 		announced.add(run.id);
 		const payload: SubagentCompletedEvent = {
@@ -149,7 +100,6 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions): 
 			results: run.results,
 		};
 		sink.emit(SUBAGENT_COMPLETED_EVENT, payload);
-		if (!sendFollowUp) return;
 		const header = formatBackgroundFollowUpHeader(run);
 		const body = summarizeRun(run);
 		sink.sendMessage(
@@ -181,10 +131,8 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions): 
 			if (!finished) return undefined;
 		}
 
-		const waiterAttached = (waiters.get(runId)?.size ?? 0) > 0;
 		controllers.delete(runId);
-		notifyWaiters(runId);
-		announce(finished, !waiterAttached);
+		announce(finished);
 		return finished;
 	};
 
@@ -195,7 +143,6 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions): 
 			recordOutcome(run.id, { state: "cancelled" });
 		}
 		controllers.clear();
-		waiters.clear();
 	};
 
 	return {
@@ -204,8 +151,6 @@ export function createBackgroundLifecycle(options: BackgroundLifecycleOptions): 
 		getController,
 		requestCancel,
 		recordOutcome,
-		waitForRun,
-		notifyWaiters,
 		announce,
 		shutdown,
 	};

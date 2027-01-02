@@ -18,6 +18,7 @@ import { resolveAgentRoot } from "./agent-root.mjs";
 
 const AGENT_ROOT = resolveAgentRoot(path.join("extensions", "subagent", "background.ts"));
 const BACKGROUND_MODULE = path.join(AGENT_ROOT, "extensions", "subagent", "background.ts");
+const INDEX_MODULE = path.join(AGENT_ROOT, "extensions", "subagent", "index.ts");
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-wiring-"));
 const agentDir = path.join(tempRoot, "agent");
@@ -130,6 +131,13 @@ registerHooks({
       return { url: "stub:background-herdr", shortCircuit: true };
     }
     if (
+      specifier === "./render.ts" &&
+      typeof context.parentURL === "string" &&
+      context.parentURL.endsWith("/index.ts")
+    ) {
+      return { url: "stub:subagent-render", shortCircuit: true };
+    }
+    if (
       specifier === "./background-progress-log.ts" &&
       typeof context.parentURL === "string" &&
       context.parentURL.endsWith("/background-progress-runtime.ts")
@@ -154,6 +162,13 @@ registerHooks({
     if (url === "stub:background-herdr") {
       return { format: "module", source: STUB_HERDR, shortCircuit: true };
     }
+    if (url === "stub:subagent-render") {
+      return {
+        format: "module",
+        source: "export function renderCall() { return {}; }\nexport function renderResult() { return {}; }",
+        shortCircuit: true,
+      };
+    }
     if (url === "stub:progress-log") {
       return { format: "module", source: STUB_PROGRESS_LOG, shortCircuit: true };
     }
@@ -171,6 +186,7 @@ after(() => {
 });
 
 const { registerBackgroundTools } = await import(pathToFileURL(BACKGROUND_MODULE).href);
+const { default: registerSubagentExtension } = await import(pathToFileURL(INDEX_MODULE).href);
 
 beforeEach(() => {
   globalThis.__piSubagentWiring.herdrAddress = undefined;
@@ -290,7 +306,7 @@ function shutdownHandlers(pi) {
 }
 
 describe("background extension wiring", () => {
-  it("registers the four background tools, the /subagents command and lifecycle events", () => {
+  it("registers the three background tools, the /subagents command and lifecycle events", () => {
     const pi = makeFakePi();
     registerBackgroundTools(pi);
 
@@ -298,8 +314,8 @@ describe("background extension wiring", () => {
       "subagent_cancel",
       "subagent_start",
       "subagent_status",
-      "subagent_wait",
     ]);
+    assert.equal(pi.tools.has("subagent_wait"), false);
     const command = pi.commands.get("subagents");
     assert.ok(command, "expected /subagents to be registered");
     assert.equal(typeof command.handler, "function");
@@ -314,28 +330,98 @@ describe("background extension wiring", () => {
     shutdownHandlers(pi);
   });
 
-  it("subagent_start describes automatic follow-up delivery and forbids wait/poll", () => {
+  it("subagent_start describes automatic follow-up delivery and forbids polling", () => {
     const pi = makeFakePi();
     registerBackgroundTools(pi);
     const description = pi.tools.get("subagent_start").description;
 
     assert.match(description, /result is delivered automatically as a follow-up message/i);
-    assert.match(description, /end your turn/i);
-    assert.match(description, /do not call subagent_wait/i);
-    assert.match(description, /do not poll subagent_status/i);
+    assert.match(
+      description,
+      /after subagent_start, end your turn and read the result from the completion follow-up message/i,
+    );
+    assert.match(description, /never poll subagent_status/i);
+    assert.match(description, /no waiting tool exists/i);
+    assert.doesNotMatch(description, /subagent_wait/i);
     assert.equal(description.includes("\u2014"), false, "user-facing description must not use em-dashes");
     shutdownHandlers(pi);
   });
 
-  it("subagent_wait describes deliberate blocking only and duplicate delivery", () => {
+  it("registers the foreground subagent alongside the background tools with no wait entry", () => {
     const pi = makeFakePi();
-    registerBackgroundTools(pi);
-    const description = pi.tools.get("subagent_wait").description;
+    registerSubagentExtension(pi);
 
-    assert.match(description, /deliberately block/i);
-    assert.match(description, /after a normal subagent_start/i);
-    assert.match(description, /duplicates/i);
-    assert.equal(description.includes("\u2014"), false);
+    assert.deepEqual([...pi.tools.keys()].sort(), [
+      "subagent",
+      "subagent_cancel",
+      "subagent_start",
+      "subagent_status",
+    ]);
+    assert.ok(pi.tools.has("subagent"));
+    assert.ok(pi.tools.has("subagent_start"));
+    assert.ok(pi.tools.has("subagent_status"));
+    assert.ok(pi.tools.has("subagent_cancel"));
+    assert.equal(pi.tools.has("subagent_wait"), false);
+    shutdownHandlers(pi);
+  });
+
+  it("keeps the foreground subagent contract unchanged", async () => {
+    const pi = makeFakePi();
+    registerSubagentExtension(pi);
+    const tool = pi.tools.get("subagent");
+
+    assert.match(
+      tool.description,
+      /Modes: single \(agent \+ task\), parallel \(tasks array\), chain \(sequential with \{previous\} placeholder\)\./,
+    );
+    assert.deepEqual(Object.keys(tool.parameters.properties).sort(), [
+      "agent",
+      "agentScope",
+      "chain",
+      "confirmProjectAgents",
+      "cwd",
+      "task",
+      "tasks",
+    ]);
+    assert.deepEqual(Object.keys(tool.parameters.properties.tasks.items.properties).sort(), [
+      "agent",
+      "cwd",
+      "task",
+    ]);
+    assert.deepEqual(Object.keys(tool.parameters.properties.chain.items.properties).sort(), [
+      "agent",
+      "cwd",
+      "task",
+    ]);
+
+    const { ctx } = makeCtx();
+    const invalid = await tool.execute("call-1", {}, undefined, undefined, ctx);
+    assert.match(invalid.content[0].text, /^Invalid parameters\. Provide exactly one mode\./);
+    assert.deepEqual(Object.keys(invalid.details).sort(), [
+      "agentScope",
+      "mode",
+      "projectAgentsDir",
+      "results",
+    ]);
+    assert.equal(invalid.details.mode, "single");
+    assert.equal(invalid.details.agentScope, "user");
+    assert.equal(invalid.details.projectAgentsDir, null);
+    assert.deepEqual(invalid.details.results, []);
+    assert.equal("runId" in invalid.details, false);
+
+    const unknown = await tool.execute(
+      "call-2",
+      { agent: "ghost", task: "look" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(unknown.isError, true);
+    assert.match(unknown.content[0].text, /Unknown agent: "ghost"/);
+    assert.equal(unknown.details.mode, "single");
+    assert.equal(unknown.details.results.length, 1);
+    assert.equal(unknown.details.results[0].agent, "ghost");
+    assert.equal("runId" in unknown.details, false);
     shutdownHandlers(pi);
   });
 

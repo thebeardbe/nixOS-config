@@ -31,23 +31,19 @@ const {
   formatHerdrMirrorHint,
 } = await load(path.join("extensions", "subagent", "background-registry.ts"));
 
+const helpersModule = await load(path.join("extensions", "subagent", "background-helpers.ts"));
 const {
-  DEFAULT_WAIT_TIMEOUT_MS,
-  MIN_WAIT_TIMEOUT_MS,
-  MAX_WAIT_TIMEOUT_MS,
   emptyRunDetails,
-  clampTimeout,
   makeFailedResult,
   summarizeRun,
   formatBackgroundFollowUpHeader,
   runDetails,
-  detailsForIds,
   backgroundToolResult,
   knownIdsText,
   formatRunIdentifier,
   formatActiveRunsMessage,
   formatSubagentsFooterStatus,
-} = await load(path.join("extensions", "subagent", "background-helpers.ts"));
+} = helpersModule;
 
 const { MAX_PARALLEL_TASKS, MAX_CONCURRENCY, MAX_ACTIVE_BACKGROUND_RUNS } = await load(
   path.join("extensions", "subagent", "limits.ts"),
@@ -703,33 +699,42 @@ describe("formatRunStatus and formatStatus", () => {
 });
 
 describe("background helpers", () => {
-  it("clampTimeout falls back to the 300000 ms default when unset or not finite", () => {
-    assert.equal(DEFAULT_WAIT_TIMEOUT_MS, 300_000);
-    assert.equal(MIN_WAIT_TIMEOUT_MS, 1_000);
-    assert.equal(MAX_WAIT_TIMEOUT_MS, 600_000);
-    assert.equal(clampTimeout(undefined), 300_000);
-    assert.equal(clampTimeout(Number.NaN), 300_000);
-    assert.equal(clampTimeout(Number.POSITIVE_INFINITY), 300_000);
-    assert.equal(clampTimeout(Number.NEGATIVE_INFINITY), 300_000);
+  it("exposes no wait-timeout constants or clampTimeout helper", () => {
+    assert.equal("DEFAULT_WAIT_TIMEOUT_MS" in helpersModule, false);
+    assert.equal("MIN_WAIT_TIMEOUT_MS" in helpersModule, false);
+    assert.equal("MAX_WAIT_TIMEOUT_MS" in helpersModule, false);
+    assert.equal("clampTimeout" in helpersModule, false);
   });
 
-  it("clampTimeout clamps to the 1000..600000 ms boundaries", () => {
-    assert.equal(clampTimeout(0), 1_000);
-    assert.equal(clampTimeout(-5_000), 1_000);
-    assert.equal(clampTimeout(999), 1_000);
-    assert.equal(clampTimeout(1_000), 1_000);
-    assert.equal(clampTimeout(1_001), 1_001);
-    assert.equal(clampTimeout(300_000), 300_000);
-    assert.equal(clampTimeout(599_999), 599_999);
-    assert.equal(clampTimeout(600_000), 600_000);
-    assert.equal(clampTimeout(600_001), 600_000);
-    assert.equal(clampTimeout(10_000_000), 600_000);
+  it("emptyRunDetails returns an independent object per call", () => {
+    const first = emptyRunDetails();
+    const second = emptyRunDetails();
+    assert.notEqual(first, second);
+    assert.notEqual(first.results, second.results);
+    assert.equal(Array.isArray(first.results), true);
+    assert.deepEqual(first, {
+      mode: "single",
+      agentScope: "user",
+      projectAgentsDir: null,
+      results: [],
+      runId: undefined,
+    });
+    first.results.push(makeResult());
+    assert.equal(second.results.length, 0);
   });
 
-  it("clampTimeout floors fractional values before clamping", () => {
-    assert.equal(clampTimeout(1_500.9), 1_500);
-    assert.equal(clampTimeout(999.9), 1_000);
-    assert.equal(clampTimeout(599_999.9), 599_999);
+  it("makeFailedResult preserves unicode error text and an empty task label", () => {
+    const result = makeFailedResult("scout", "", "\u00e9chec \ud83d\ude80");
+    assert.equal(result.agent, "scout");
+    assert.equal(result.agentSource, "unknown");
+    assert.equal(result.task, "");
+    assert.equal(result.stderr, "\u00e9chec \ud83d\ude80");
+    assert.equal(result.errorMessage, "\u00e9chec \ud83d\ude80");
+    assert.equal(result.errorMessage, result.stderr);
+    assert.equal(result.exitCode, 1);
+    assert.deepEqual(result.messages, []);
+    assert.deepEqual(result.usage, ZERO_USAGE);
+    assert.equal(isFailedResult(result), true);
   });
 
   it("emptyRunDetails returns the foreground-compatible empty details shape", () => {
@@ -820,46 +825,37 @@ describe("background helpers", () => {
     });
   });
 
-  it("detailsForIds returns run details for a single known id", () => {
+  it("exposes no detailsForIds helper", () => {
+    assert.equal("detailsForIds" in helpersModule, false);
+    assert.equal(helpersModule.detailsForIds, undefined);
+  });
+
+  it("runDetails reports a running run with empty results", () => {
     const registry = new BackgroundRunRegistry();
     const run = startedRun(registry);
-    registry.complete(run.id, [makeResult()], 2_000);
-    const details = detailsForIds(registry, [run.id, "bg-unknown"]);
-    assert.equal(details.runId, "bg-1");
+    const details = runDetails(run);
     assert.equal(details.mode, "single");
-    assert.equal(details.results.length, 1);
+    assert.equal(details.agentScope, "user");
+    assert.equal(details.projectAgentsDir, null);
+    assert.deepEqual(details.results, []);
+    assert.equal(details.runId, "bg-1");
+    assert.deepEqual(Object.keys(details).sort(), [
+      "agentScope",
+      "mode",
+      "projectAgentsDir",
+      "results",
+      "runId",
+    ]);
   });
 
-  it("detailsForIds merges multiple runs into parallel details", () => {
+  it("summarizeRun reports an empty parallel run with zero successes", () => {
     const registry = new BackgroundRunRegistry();
-    const a = startedRun(registry, { startedAt: 1, agentScope: "both", projectAgentsDir: "/tmp/p" });
-    const b = startedRun(registry, { startedAt: 2, agentScope: "user", agents: ["beta"] });
-    registry.complete(a.id, [makeResult({ agent: "alpha" })], 10);
-    registry.complete(b.id, [makeResult({ agent: "beta" })], 11);
-    const details = detailsForIds(registry, [a.id, b.id]);
-    assert.equal(details.mode, "parallel");
-    assert.equal(details.agentScope, "both");
-    assert.equal(details.projectAgentsDir, "/tmp/p");
-    assert.equal(details.runId, undefined);
-    assert.deepEqual(details.results.map((r) => r.agent), ["alpha", "beta"]);
-  });
-
-  it("detailsForIds returns empty user-fallback details for unknown or empty ids", () => {
-    const registry = new BackgroundRunRegistry();
-    assert.deepEqual(detailsForIds(registry, []), {
-      mode: "single",
-      agentScope: "user",
-      projectAgentsDir: null,
-      results: [],
-      runId: undefined,
-    });
-    assert.deepEqual(detailsForIds(registry, ["bg-nope"]), {
-      mode: "single",
-      agentScope: "user",
-      projectAgentsDir: null,
-      results: [],
-      runId: undefined,
-    });
+    const run = startedRun(registry, { mode: "parallel", agents: [] });
+    registry.complete(run.id, [], 2_000);
+    const text = summarizeRun(registry.get(run.id));
+    assert.match(text, /^Parallel: 0\/0 succeeded/);
+    assert.equal(text.endsWith("\n\n"), true);
+    assert.doesNotMatch(text, /---/);
   });
 
   it("backgroundToolResult wraps text and details, setting isError only when true", () => {

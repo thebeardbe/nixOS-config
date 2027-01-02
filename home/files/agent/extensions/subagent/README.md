@@ -13,7 +13,7 @@ Its parameter names, output text and `details` shape
 (`{mode, agentScope, projectAgentsDir, results}`) are a contract: the
 `pi-workflow` package gates and records stages from them. Do not change them.
 
-## Background: `subagent_start` / `subagent_status` / `subagent_wait` / `subagent_cancel`
+## Background: `subagent_start` / `subagent_status` / `subagent_cancel`
 
 - `subagent_start` (`agent`+`task`, or `tasks`, no chain) returns immediately
   with a run id (`bg-1`, `bg-2`, ...) and `details.results` empty. The child
@@ -23,39 +23,31 @@ Its parameter names, output text and `details` shape
   `pi.events` with `{runId, mode, agentScope, projectAgentsDir, results}`
   (`results` is the same `SingleResult[]` as the foreground tool). A follow-up
   message (`customType: "subagent.background"`, `deliverAs: "followUp"`,
-  `triggerTurn: true`) wakes an idle orchestrator unless a `subagent_wait`
-  waiter is attached to that run, in which case the waiter receives the same
-  summary as its tool result and the duplicate follow-up is skipped. The
-  message starts with a header naming the run id, agent(s) and outcome
-  (completed, failed, cancelled or completed with N failure(s)), followed by
-  the foreground-equivalent summary text.
-- `subagent_wait` deliberately blocks the same turn until a run (or every
-  active one) finishes, returns the foreground summary text, and times out
-  without leaving waiters behind. A waiter disposed on timeout removes itself,
-  so a later completion still sends the follow-up. Waiters are tracked per run,
-  so parallel waits do not suppress each other's delivery. After a normal
-  `subagent_start` it duplicates the automatic delivery and should not be used.
-- `subagent_status` is a single on-demand check, not a polling tool.
+  `triggerTurn: true`) is always sent and wakes an idle orchestrator. Calling
+  `subagent_status` never suppresses or replaces it. The message starts with a
+  header naming the run id, agent(s) and outcome (completed, failed, cancelled
+  or completed with N failure(s)), followed by the foreground-equivalent
+  summary text.
+- `subagent_status` is a single on-demand status check, not a polling loop;
+  results arrive automatically as follow-up messages. It never suppresses or
+  replaces follow-up delivery.
 - `subagent_cancel` aborts the child; the launch path remains the single writer
   of terminal state, so results that already arrived win over a late cancel.
 - `session_shutdown` suppresses all later announcements and cancels active
   runs.
 
-`pi-workflow` does not gate `subagent_start` yet. Until it does (see the
-contract in `~/Documents/agent-notes/pi/subagents.md`), background starts are
-invisible to its stage gate: do not run pipeline stages in background mode
-where those guards are live.
+`pi-workflow` gates and records stages from `subagent_start` as well as the
+foreground tool (see the contract in `~/Documents/agent-notes/pi/subagents.md`).
 
 ## Delivery semantics
 
 `subagent_start` returns as soon as the run is registered. On completion the
-extension emits `subagent:completed` (the workflow gate listens to it) and,
-when no `subagent_wait` waiter is attached to that run, sends the follow-up
-message headed with the run id, agent(s) and outcome. The model should end its
-turn after `subagent_start` and let that message wake it: it must not call
-`subagent_wait` or poll `subagent_status`. `subagent_wait` exists only for
-deliberately blocking the same turn, for example scripted sequencing, and
-duplicates the delivery after a normal start.
+extension emits `subagent:completed` (the workflow gate listens to it) and
+always sends the follow-up message headed with the run id, agent(s) and
+outcome. Nothing suppresses that delivery. The model should dispatch with
+`subagent_start`, end its turn and read the result from the completion follow-up
+message. Never poll `subagent_status` (no waiting tool exists; do not try to
+block the turn).
 
 ## Live progress, log and footer
 
@@ -101,9 +93,9 @@ The `/subagents` command prints the run list using the registry formatter (one
 line per run with run id, mode, state, agents, elapsed and failed count for
 finished runs) plus a short summary line. Running rows append the current
 activity, for example `bg-3 | single | running | agent: builder | elapsed: 24s
-| bash: sleep 1`. `/subagents <runId>` prints that run's summary text, the same
-text `subagent_wait` returns, or for a running run the still-running line with
-its current activity; unknown ids print the known-ids message. It prints
+| bash: sleep 1`. `/subagents <runId>` prints that run's summary text, or for a
+running run the still-running line with its current activity; unknown ids print
+the known-ids message. It prints
 through `ctx.ui.notify`; the `subagent_status` tool remains the model-facing
 check and uses the same activity-aware formatter.
 
@@ -213,16 +205,16 @@ shutting down, then stops all further writes and footer updates.
 | File | Responsibility |
 |---|---|
 | `index.ts` | foreground `subagent` tool definition and dispatch |
-| `background.ts` | the four background tools, pi event glue and command wiring |
+| `background.ts` | the three background tools, pi event glue and command wiring |
 | `background-launch.ts` | starts one background run and forwards child progress events |
 | `background-herdr.ts` | hc detection, mirror launch args/name builder and launch controller |
 | `mirror.ts` | read-only herdr progress terminal (incremental reader use, frame renderer, OSC status, timeouts) |
-| `background-lifecycle.ts` | terminal state, waiters, announcements, shutdown (no pi import) |
+| `background-lifecycle.ts` | terminal state, announcements, shutdown (no pi import) |
 | `background-registry.ts` | pure in-memory run registry, ids, caps, retention, status text |
 | `background-progress.ts` | pure progress tracker, formatting and width-aware render helper |
 | `background-progress-log.ts` | `/tmp/pi-subagents` log path, bounded JSONL writer, parser/incremental reader and 24h cleanup |
 | `background-progress-runtime.ts` | per-run tracker, log writer and live listeners |
-| `background-helpers.ts` | timeout clamping, summary/details builders, status text, completed-event type |
+| `background-helpers.ts` | summary and details builders, status text, completed-event type |
 | `background-status.ts` | footer status and deferred OSC 7501 status controller |
 | `background-command.ts` | human-facing `/subagents` command and `watch` routing |
 | `background-watch.ts` | in-pi watch overlay and non-TUI transcript output |

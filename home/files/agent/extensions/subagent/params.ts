@@ -1,9 +1,7 @@
 /**
- * Tool parameters for the subagent tool.
- *
- * Kept in its own module because both the tool definition (index.ts) and the
- * renderers (render.ts) need the same shape: the renderers are typed from the
- * schema, so the drawn call cannot drift from the accepted arguments.
+ * Tool parameters for the subagent tool, shared by the tool definition
+ * (index.ts) and renderers (render.ts); renderers are typed from the schema so
+ * the drawn call cannot drift from accepted arguments.
  */
 
 import type { Static } from "typebox";
@@ -61,17 +59,6 @@ export const SubagentStatusParams = Type.Object({
 });
 
 export type SubagentStatusArgs = Static<typeof SubagentStatusParams>;
-
-export const SubagentWaitParams = Type.Object({
-	runId: Type.Optional(
-		Type.String({ description: "Background run id to wait for. Omit to wait for every active run." }),
-	),
-	timeoutMs: Type.Optional(
-		Type.Number({ description: "Maximum wait in milliseconds (default 300000, range 1000..600000)" }),
-	),
-});
-
-export type SubagentWaitArgs = Static<typeof SubagentWaitParams>;
 
 export const SubagentCancelParams = Type.Object({
 	runId: Type.String({ description: "Background run id to cancel" }),

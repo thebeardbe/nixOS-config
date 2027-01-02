@@ -3,8 +3,9 @@ description: Delegate an implementation task to the builder subagent
 argument-hint: "<task>"
 ---
 Start agent `builder` in the background with `subagent_start` to implement this
-task. Read its result from the completion (the follow-up message or
-`subagent_wait` with the run id). Do not implement it yourself.
+task, then end your turn and read the result from the completion follow-up
+message. Never poll `subagent_status` (no waiting tool exists; do not try to
+block the turn). Do not implement it yourself.
 
 Task: $@
 

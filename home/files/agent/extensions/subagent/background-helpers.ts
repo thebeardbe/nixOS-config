@@ -11,9 +11,6 @@ import { countFailedResults, type BackgroundRun, type BackgroundRunMode, type Ba
 import type { SingleResult } from "./results.ts";
 import { buildParallelSummary, buildSingleSummary } from "./summary.ts";
 
-export const DEFAULT_WAIT_TIMEOUT_MS = 300_000;
-export const MIN_WAIT_TIMEOUT_MS = 1_000;
-export const MAX_WAIT_TIMEOUT_MS = 600_000;
 const FAILED_EXIT_CODE = 1;
 
 export interface BackgroundRunDetails {
@@ -34,11 +31,6 @@ export interface SubagentCompletedEvent {
 
 export function emptyRunDetails(runId?: string): BackgroundRunDetails {
 	return { mode: "single", agentScope: "user", projectAgentsDir: null, results: [], runId };
-}
-
-export function clampTimeout(timeoutMs: number | undefined): number {
-	if (timeoutMs === undefined || !Number.isFinite(timeoutMs)) return DEFAULT_WAIT_TIMEOUT_MS;
-	return Math.min(MAX_WAIT_TIMEOUT_MS, Math.max(MIN_WAIT_TIMEOUT_MS, Math.floor(timeoutMs)));
 }
 
 export function makeFailedResult(agent: string, task: string, message: string): SingleResult {
@@ -92,21 +84,6 @@ export function runDetails(run: BackgroundRun): BackgroundRunDetails {
 		projectAgentsDir: run.projectAgentsDir,
 		results: run.results,
 		runId: run.id,
-	};
-}
-
-export function detailsForIds(registry: BackgroundRunRegistry, ids: string[]): BackgroundRunDetails {
-	const runs = ids
-		.map((id) => registry.get(id))
-		.filter((run): run is BackgroundRun => run !== undefined);
-	if (runs.length === 1) return runDetails(runs[0]);
-	const first = runs[0];
-	return {
-		mode: runs.length > 1 ? "parallel" : (first?.mode ?? "single"),
-		agentScope: first?.agentScope ?? "user",
-		projectAgentsDir: first?.projectAgentsDir ?? null,
-		results: runs.flatMap((run) => run.results),
-		runId: undefined,
 	};
 }
 
