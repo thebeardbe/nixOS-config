@@ -5,6 +5,8 @@
  * effects, and no process.env reads.
  */
 
+import { parseNixTestWrapper, splitCommandWords } from "./reviewer-nix-test-wrapper.ts";
+
 const KNOWN_RUNNERS = new Set([
   "npm", "pnpm", "yarn", "node", "npx", "pytest", "python", "python3",
   "make", "just", "cargo", "go", "bun",
@@ -186,7 +188,7 @@ function validateMake(tokens: string[]): string | null {
   return null;
 }
 
-export function validateTestCommandShape(testCommand: string): string | null {
+function validateTestCommandAtDepth(testCommand: string, depth: number): string | null {
   const raw = testCommand.trim();
   const meta = raw.match(SHELL_METACHARACTER);
   if (meta) {
@@ -195,22 +197,46 @@ export function validateTestCommandShape(testCommand: string): string | null {
   }
   const command = normalizeWhitespace(raw);
   if (!command) return "workflow.testCommand is empty";
-  const tokens = command.split(" ");
+  const tokens = splitCommandWords(raw);
+  if (tokens === null) {
+    return "workflow.testCommand has an unterminated quote or escape";
+  }
   const runner = tokens[0];
+  const args = tokens.slice(1);
+  if (runner === "nix" || runner === "nix-shell") {
+    if (depth > 0) {
+      return `nested Nix wrapper "${runner}" is not allowed`;
+    }
+    if (args.includes("--")) {
+      return `workflow.testCommand ${runner} must not contain the "--" separator`;
+    }
+    const parsed = parseNixTestWrapper(runner, args);
+    if ("detail" in parsed) {
+      return `workflow.testCommand ${runner} wrapper is invalid: ${parsed.detail}`;
+    }
+    const innerError = validateTestCommandAtDepth(parsed.inner, depth + 1);
+    if (innerError) {
+      return `workflow.testCommand ${runner} inner command is invalid: ${innerError}`;
+    }
+    return null;
+  }
   if (!KNOWN_RUNNERS.has(runner)) {
     return `workflow.testCommand runner "${runner}" is not a known test runner`;
+  }
+  if (args.includes("--")) {
+    return `workflow.testCommand ${runner} must not contain the "--" separator`;
   }
   if (runner === "npm" || runner === "pnpm" || runner === "yarn") {
     return validatePackageManager(tokens);
   }
   if (runner === "node") return validateNode(tokens);
   if (runner === "npx") return validateNpx(tokens);
-  if (runner === "pytest") return validatePytest(tokens.slice(1));
+  if (runner === "pytest") return validatePytest(args);
   if (runner === "python" || runner === "python3") {
-    if (tokens[1] !== "-m" || tokens[2] !== "pytest") {
+    if (args[0] !== "-m" || args[1] !== "pytest") {
       return `${runner} is only allowed as "${runner} -m pytest"`;
     }
-    return validatePytest(tokens.slice(3));
+    return validatePytest(args.slice(2));
   }
   if (runner === "make" || runner === "just") return validateMake(tokens);
   if (runner === "cargo") {
@@ -231,12 +257,25 @@ export function validateTestCommandShape(testCommand: string): string | null {
   return null;
 }
 
+export function validateTestCommandShape(testCommand: string): string | null {
+  return validateTestCommandAtDepth(testCommand, 0);
+}
+
 export function malformedTestReason(error: string | null): string | null {
   return error ? `configured workflow.testCommand is refused: ${error}` : null;
+}
+
+function sameCommandWords(left: string, right: string): boolean {
+  const a = splitCommandWords(left);
+  const b = splitCommandWords(right);
+  if (a === null || b === null || a.length !== b.length) return false;
+  return a.every((word, index) => word === b[index]);
 }
 
 export function matchesTestCommand(raw: string, normTest: string): boolean {
   if (!normTest) return false;
   if (normalizeWhitespace(raw) === normTest) return true;
-  return normalizeWhitespace(stripAllowedRedirects(raw)) === normTest;
+  const stripped = stripAllowedRedirects(raw);
+  if (normalizeWhitespace(stripped) === normTest) return true;
+  return sameCommandWords(stripped, normTest);
 }
