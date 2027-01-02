@@ -95,14 +95,32 @@ finished runs) plus a short summary line. Running rows append the current
 activity, for example `bg-3 | single | running | agent: builder | elapsed: 24s
 | bash: sleep 1`. `/subagents <runId>` prints that run's summary text, or for a
 running run the still-running line with its current activity; unknown ids print
-the known-ids message. It prints
+the known-ids message plus a short usage hint naming the accepted forms:
+`/subagents`, `/subagents <runId>`, `/subagents watch|view|show [runId]` and
+`/subagents <runId> watch|view|show`. The slash-command menu description reads
+`List background subagent runs; <runId> shows status; watch|view|show [runId]
+or <runId> watch|view|show opens the live viewer`. Argument autocomplete
+(`getArgumentCompletions`) suggests the action words `watch`, `view` and `show`
+with short descriptions, plus known run ids with their state and agent names,
+when the argument is empty or matches an action or run id prefix. After an
+action word plus a space it completes run ids as full arguments (`watch bg-1`,
+`view bg-1`, `show bg-1`); after a known run id plus a space it completes the
+action words as full arguments (`bg-1 watch`, `bg-1 view`, `bg-1 show`). Unknown
+ids and non-matching prefixes return no suggestions. It prints
 through `ctx.ui.notify`; the `subagent_status` tool remains the model-facing
 check and uses the same activity-aware formatter.
 
 ## `/subagents watch [runId]`
 
-`/subagents watch` picks the most recent active run, else the most recent
-finished run. `/subagents watch <runId>` picks that run, and an unknown id
+`watch`, `view` and `show` are equivalent aliases. Accepted forms are
+`/subagents watch [runId]`, `/subagents view [runId]`,
+`/subagents show [runId]` and the run id first:
+`/subagents <runId> watch|view|show`. Extra tokens or an unknown action word
+fall through to the unknown run id warning and its usage hint.
+
+`/subagents watch` (or `view`/`show`) with no run id picks the most recent
+active run, else the most recent finished run. `/subagents watch <runId>` (or
+`view`/`show`, or `<runId> watch|view|show`) picks that run, and an unknown id
 prints the known-ids message. In TUI mode it opens a modal overlay through
 `ctx.ui.custom(..., { overlay: true })` rendering the shared progress helper:
 header with run id, agents, state, elapsed time and current tool, then the live

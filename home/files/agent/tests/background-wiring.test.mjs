@@ -330,6 +330,43 @@ describe("background extension wiring", () => {
     shutdownHandlers(pi);
   });
 
+  it("/subagents exposes argument completions and describes watch/view/show and run ids", () => {
+    const pi = makeFakePi();
+    registerBackgroundTools(pi);
+    const command = pi.commands.get("subagents");
+    assert.ok(command, "expected /subagents to be registered");
+    assert.equal(typeof command.getArgumentCompletions, "function");
+    assert.match(command.description, /watch\|view\|show/);
+    assert.match(command.description, /<runId>/);
+    assert.match(command.description, /live viewer/i);
+    shutdownHandlers(pi);
+  });
+
+  it("/subagents getArgumentCompletions suggests actions and the registered run ids", async () => {
+    const pi = makeFakePi();
+    registerBackgroundTools(pi);
+    const release = deferredRun("run output");
+    const { ctx } = makeCtx();
+    await pi.tools
+      .get("subagent_start")
+      .execute("call-1", { agent: "scout", task: "look" }, undefined, undefined, ctx);
+
+    const command = pi.commands.get("subagents");
+    assert.deepEqual(
+      command.getArgumentCompletions("").map((item) => item.value),
+      ["watch", "view", "show", "bg-1"],
+    );
+    assert.deepEqual(
+      command.getArgumentCompletions("watch ").map((item) => item.value),
+      ["watch bg-1"],
+    );
+    assert.equal(command.getArgumentCompletions("bg-404"), null);
+
+    release();
+    await delay(0);
+    shutdownHandlers(pi);
+  });
+
   it("subagent_start describes automatic follow-up delivery and forbids polling", () => {
     const pi = makeFakePi();
     registerBackgroundTools(pi);
@@ -507,7 +544,10 @@ describe("background extension wiring", () => {
     const unknown = makeCtx();
     await command.handler("bg-999", unknown.ctx);
     assert.deepEqual(unknown.notifications, [
-      { text: "Unknown run id: bg-999. Known ids: bg-1", level: "warning" },
+      {
+        text: "Unknown run id: bg-999. Known ids: bg-1. Usage: /subagents, /subagents <runId>, /subagents watch|view|show [runId], /subagents <runId> watch|view|show",
+        level: "warning",
+      },
     ]);
 
     shutdownHandlers(pi);
