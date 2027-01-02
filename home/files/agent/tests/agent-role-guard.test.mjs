@@ -692,3 +692,227 @@ describe("agent-role-guard extension wiring (builder/test-writer spot-check)", (
     }
   });
 });
+
+describe("agent-role-guard extension wiring (test-evidence ownership)", () => {
+  const CWD = "/work/project";
+  const ctx = { cwd: CWD };
+  const EVIDENCE_PATHS = [
+    "tests/test-evidence/red.txt",
+    "tests/test-evidence/2025-01-02/run.json",
+    "test/test-evidence/red.txt",
+    "test-evidence/red.txt",
+    "test-evidence/",
+  ];
+  const ALL_ROLES = ["builder", "test-writer", "reviewer", "security-reviewer"];
+
+  function assertEvidenceBlock(result, role, label, target) {
+    assertBlockedByRole(result, role, label);
+    assert.match(result.reason, /test evidence/i, `${label}: expected an evidence refusal, got: ${result.reason}`);
+    if (target) {
+      assert.ok(
+        result.reason.includes(target),
+        `${label}: expected refusal to name ${JSON.stringify(target)}, got: ${result.reason}`,
+      );
+    }
+    assert.match(result.reason, /workflow gate/i, `${label}: expected the gate remedy, got: ${result.reason}`);
+    assert.match(
+      result.reason,
+      /tests\/test-evidence\/, test\/test-evidence\/ or a root test-evidence\//i,
+      `${label}: expected evidence directory names, got: ${result.reason}`,
+    );
+    assert.match(
+      result.reason,
+      /declared workflow test command/i,
+      `${label}: expected the declared test-command remedy, got: ${result.reason}`,
+    );
+  }
+
+  it("blocks edit and write inside evidence directories for every role with the remedy", async () => {
+    for (const role of ALL_ROLES) {
+      const { toolCall } = await loadGuard(role);
+      for (const target of EVIDENCE_PATHS) {
+        for (const [toolName, input] of [
+          ["write", { path: target, content: "evidence" }],
+          ["edit", { path: target, oldText: "a", newText: "b" }],
+        ]) {
+          const result = await toolCall(toolEvent(toolName, input), ctx);
+          assertEvidenceBlock(result, role, `${role} ${toolName} ${target}`, target);
+        }
+      }
+    }
+  });
+
+  it("blocks evidence writes that use traversal to reach an evidence directory", async () => {
+    for (const role of ALL_ROLES) {
+      const { toolCall } = await loadGuard(role);
+      for (const target of ["../tests/test-evidence/red.txt", "tests/../test-evidence/red.txt"]) {
+        const result = await toolCall(toolEvent("write", { path: target, content: "x" }), ctx);
+        assertEvidenceBlock(result, role, `${role} traversal write ${target}`, target);
+      }
+    }
+  });
+
+  it("keeps allowing the test-writer to edit non-evidence test files", async () => {
+    const { toolCall } = await loadGuard("test-writer");
+    for (const [toolName, input] of [
+      ["write", { path: "tests/unit/calc.test.mjs", content: "x" }],
+      ["edit", { path: "tests/unit/calc.test.mjs", oldText: "a", newText: "b" }],
+      ["write", { path: "spec/foo_spec.rb", content: "x" }],
+      ["edit", { path: "src/app.test.ts", oldText: "a", newText: "b" }],
+      ["write", { path: "tests/test-evidence-notes.md", content: "notes" }],
+    ]) {
+      const result = await toolCall(toolEvent(toolName, input), ctx);
+      assertNotBlocked(result, `test-writer ${toolName} ${JSON.stringify(input)}`);
+    }
+  });
+
+  it("blocks test-writer shell access to evidence directories", async () => {
+    const { toolCall } = await loadGuard("test-writer");
+    for (const command of [
+      "cat tests/test-evidence/red.txt",
+      "rm -rf test-evidence/",
+      "ls test/test-evidence",
+      "echo x > tests/test-evidence/red.txt",
+    ]) {
+      const result = await toolCall(toolEvent("bash", { command }), ctx);
+      assertEvidenceBlock(result, "test-writer", `test-writer bash ${command}`, command);
+    }
+  });
+
+  it("still lets the test-writer run tests and read non-evidence test paths", async () => {
+    const { toolCall } = await loadGuard("test-writer");
+    for (const command of ["node --test tests/app.test.mjs", "cat tests/app.test.mjs", "pytest -q"]) {
+      const result = await toolCall(toolEvent("bash", { command }), ctx);
+      assertNotBlocked(result, `test-writer bash ${command}`);
+    }
+  });
+
+  it("lets the builder run the declared test-runner commands as before", async () => {
+    const { toolCall } = await loadGuard("builder");
+    for (const command of [
+      "npm test",
+      "npm run test",
+      "node --test tests/*.test.mjs",
+      "node --test",
+      "pytest -q",
+      "python -m pytest",
+      "nix-shell --run pytest",
+      "nix-shell --run 'pytest -q'",
+      "pnpm test",
+      "cargo test",
+    ]) {
+      const result = await toolCall(toolEvent("bash", { command }), ctx);
+      assertNotBlocked(result, `builder bash ${command}`);
+    }
+  });
+
+  it("blocks builder shell access to evidence and still blocks test paths", async () => {
+    const { toolCall } = await loadGuard("builder");
+    for (const command of [
+      "cat tests/test-evidence/red.txt",
+      "rm -rf test-evidence/",
+      "cat test/test-evidence/red.txt",
+      "echo x > test-evidence/red.txt",
+      "cat ../tests/test-evidence/red.txt",
+    ]) {
+      const result = await toolCall(toolEvent("bash", { command }), ctx);
+      assertEvidenceBlock(result, "builder", `builder bash ${command}`, command);
+    }
+    for (const command of [
+      "cat tests/app.test.mjs",
+      "rm src/foo.test.ts",
+      "ls tests/unit",
+      "grep -rn foo src/__tests__/",
+    ]) {
+      const result = await toolCall(toolEvent("bash", { command }), ctx);
+      assertBlockedByRole(result, "builder", `builder bash ${command}`);
+      assert.match(result.reason, /shell access to a test path/i, `expected test-path refusal for: ${command}`);
+    }
+  });
+
+  it("blocks builder read, ls, grep and find against evidence directories", async () => {
+    const { toolCall } = await loadGuard("builder");
+    const cases = [
+      ["read", { path: "tests/test-evidence/red.txt" }, "tests/test-evidence/red.txt"],
+      ["read", { path: "test/test-evidence/red.txt" }, "test/test-evidence/red.txt"],
+      ["read", { path: "test-evidence/red.txt" }, "test-evidence/red.txt"],
+      ["ls", { path: "tests/test-evidence" }, "tests/test-evidence"],
+      ["ls", { path: "test-evidence/" }, "test-evidence/"],
+      ["grep", { pattern: "fail", path: "tests/test-evidence" }, "tests/test-evidence"],
+      ["grep", { pattern: "red", path: "src", glob: "tests/test-evidence/**" }, "tests/test-evidence"],
+      ["find", { pattern: "*.txt", path: "test/test-evidence" }, "test/test-evidence"],
+      ["find", { pattern: "test-evidence/**", path: "." }, "test-evidence"],
+    ];
+    for (const [toolName, input, target] of cases) {
+      const result = await toolCall(toolEvent(toolName, input), ctx);
+      assertEvidenceBlock(result, "builder", `builder ${toolName} ${JSON.stringify(input)}`, target);
+    }
+  });
+
+  it("still blocks builder read of ordinary test paths", async () => {
+    const { toolCall } = await loadGuard("builder");
+    for (const input of [
+      { path: "tests/app.test.mjs" },
+      { path: "src/app.test.ts" },
+      { path: "spec/foo.rb" },
+    ]) {
+      const result = await toolCall(toolEvent("read", input), ctx);
+      assertBlockedByRole(result, "builder", `builder read ${input.path}`);
+      assert.match(result.reason, /reading test file/i, `expected test-file refusal for ${input.path}`);
+    }
+  });
+
+  it("does not treat near-miss evidence names as evidence for the builder", async () => {
+    const { toolCall } = await loadGuard("builder");
+    for (const target of [
+      "src/test-evidence-notes.md",
+      "src/evidence.ts",
+      "docs/test-evidence.md",
+      "docs/evidence/report.txt",
+    ]) {
+      const readResult = await toolCall(toolEvent("read", { path: target }), ctx);
+      assertNotBlocked(readResult, `builder read near-miss ${target}`);
+      const writeResult = await toolCall(toolEvent("write", { path: target, content: "x" }), ctx);
+      assertNotBlocked(writeResult, `builder write near-miss ${target}`);
+    }
+  });
+
+  it("keeps reviewer restrictions unchanged around evidence", async (t) => {
+    const raw = fs.mkdtempSync(path.join(os.tmpdir(), "evidence-reviewer-"));
+    t.after(() => fs.rmSync(raw, { recursive: true, force: true }));
+    const repo = fs.realpathSync(raw);
+    const { toolCall } = await loadGuard("reviewer");
+    const repoCtx = { cwd: repo };
+    const sha = "a".repeat(40);
+
+    assertNotBlocked(
+      await toolCall(toolEvent("write", { path: `.pi/reviews/${sha}.json`, content: "{}" }), repoCtx),
+      "reviewer write review artefact",
+    );
+    assertNotBlocked(
+      await toolCall(toolEvent("read", { path: "src/app.ts" }), repoCtx),
+      "reviewer read source",
+    );
+    assertNotBlocked(
+      await toolCall(toolEvent("bash", { command: "git status --short" }), repoCtx),
+      "reviewer read-only git status",
+    );
+
+    assertBlockedByRole(
+      await toolCall(toolEvent("edit", { path: "src/app.ts", oldText: "a", newText: "b" }), repoCtx),
+      "reviewer",
+      "reviewer edit source",
+    );
+    assertBlockedByRole(
+      await toolCall(toolEvent("bash", { command: "rm -rf build" }), repoCtx),
+      "reviewer",
+      "reviewer destructive bash",
+    );
+    assertEvidenceBlock(
+      await toolCall(toolEvent("write", { path: "tests/test-evidence/red.txt", content: "x" }), repoCtx),
+      "reviewer",
+      "reviewer write evidence",
+      "tests/test-evidence/red.txt",
+    );
+  });
+});

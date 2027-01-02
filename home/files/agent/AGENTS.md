@@ -27,9 +27,10 @@ own `AGENTS.md` or `CODING_GUIDELINES.md` overrides it. Skills in
 8. **New project? Agree the stack first** (§2); never scaffold silently.
 9. **No god files.** Split by responsibility; the `file-size-guard` extension
    blocks growth past the limit (§6) and asks you when it does.
-10. **Delegate execution** to the subagents (§1): implement with `builder`,
-    test with `test-writer`, review with `reviewer`. Never give the builder
-    test files, test names, or test output.
+10. **Delegate execution** to the subagents (§1): write tests with
+    `test-writer`, implement with `builder`, review with `reviewer`. Never
+    give the builder test files, test names, or test evidence; it may run the
+    declared test command and read its output.
 
 ## 1. Propose before building
 
@@ -53,10 +54,14 @@ from the completion follow-up message. Never poll `subagent_status` (no waiting
 tool exists; do not try to block the turn). The blocking `subagent` tool stays
 for chain dispatch or when a blocking call is explicitly wanted:
 
-- **builder** - production code, build, typecheck, lint. It must never receive
-  test code, test names, or test output.
-- **test-writer** - writes and runs the tests, derived from the source and the
-  task, never from the builder's summary. It does not touch production code.
+- **builder** - production code, build, typecheck, lint. It may run the
+  declared `workflow.testCommand` and read its output for feedback, but it must
+  never receive or read test code, test names or test evidence, and never edit
+  test files or evidence.
+- **test-writer** - writes the tests first, derived from the source, the task
+  and the approved test contract, never from the builder's summary. It runs
+  them red and reports the red result. It does not touch production code or
+  test evidence; the workflow gate writes the evidence.
 - **reviewer** - read-only senior review and red-team; enforces these guidelines
   and reports findings by severity (runs a stronger model). It also checks any
   accepted assumptions recorded in `.git/pi-workflow.json` (`assumedQuestions`)
@@ -69,15 +74,20 @@ for chain dispatch or when a blocking call is explicitly wanted:
   read-only comment review with no shell and no write tools, invoked by
   `/comment-review`.
 
-Order matters: **builder first**, then **test-writer**, then run the suite,
-then **reviewer**. The builder runs before tests exist, and a role guard blocks
-it from reading test paths afterwards. Never paste test source, test names or
-failure output into a builder task; if a test fails, describe the required
-behaviour and let the builder fix the code. A **firewall hard-blocks** any
-builder task containing test source, a case identifier, or runner output, and any
-chain step that feeds `{previous}` into the builder, so phrase every builder task
-as behaviour only. Naming a location or the runner command is allowed. Do not
-fix the builder's or the reviewer's work yourself unless the user asks.
+Order matters: **test-writer first** (tests red, gate writes red evidence), then
+**builder**, then the gate runs the suite green and appends green evidence, then
+**reviewer**. The test-writer writes the tests before the builder implements. A
+role guard blocks the builder from reading or editing test paths and evidence,
+but allows it to run the declared `workflow.testCommand` and see its output.
+Never paste test source, test names, test evidence or failure output into a
+builder task; if a test fails, the builder runs the declared command itself or
+you describe the required behaviour. A **firewall hard-blocks** any builder task
+containing test source, a case identifier, or runner output, and any chain step
+that feeds `{previous}` into the builder, so phrase every builder task as
+behaviour only. Naming a location or the runner command is allowed. The gate,
+not the builder's claim, decides whether the tests are green. Refactor plans
+with no added or edited tests skip the red phase. Do not fix the builder's or
+the reviewer's work yourself unless the user asks.
 
 Quick commands: `/feature <task>` (full pipeline) and `/plan` come from the
 pi-workflow package; local prompts are `/build`, `/test`, `/review`, `/fix` and
@@ -102,12 +112,22 @@ assigned.
   `/tmp/`, plus one-line edits through `/fix`; its shell access is limited to
   read-only inspection utilities, the declared `workflow.testCommand` and
   `git add`/`commit`/`push`. Typecheck, lint and build run through the builder;
-  tests run through the test-writer. Source changes go through the builder
-  subagent, enforced by the orchestrator guard.
-- **Pipeline.** builder, then commit the stage; test-writer, then commit the
-  stage; the suite must be green; reviewer only after green tests for HEAD; a
-  rejection goes back to the builder naming the report path; loop until green
-  and approved.
+  tests run through the test-writer for the red run. Test evidence is written
+  by the workflow gate, not by agents, under the tests directory; the gate runs
+  and records green. Source changes go through the builder subagent, enforced
+  by the orchestrator guard.
+- **Pipeline.** plan approved with a test contract; test-writer writes tests
+  first and runs them red; the workflow gate writes the red evidence to
+  `tests/test-evidence/` or `test/test-evidence/` (root `test-evidence/` when
+  there is no tests directory); the orchestrator commits the tests and
+  evidence; then builder implements and may run the declared
+  `workflow.testCommand` and read its output, but never reads or edits test
+  files or evidence; the workflow gate runs the suite green and appends green
+  evidence, with no green test-writer stage; reviewer only after green tests for
+  HEAD; a rejection goes back to the builder naming the report path; loop until
+  green and approved. Refactor plans with no added or edited tests skip the red
+  phase. The gate, not the builder's claim, decides green. Push gate behaviour
+  is unchanged.
 - **Comments.** Follow the `comment-discipline` skill from the pi-workflow
   package. Comments never reach code lines per file; inline comments 10 percent
   target, 15 percent alarm; at most 2 consecutive inline lines and 6 consecutive

@@ -3,36 +3,15 @@ import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { basename, dirname, join, resolve } from "node:path";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { bashTouchesTests, isTestPath } from "./lib/test-content.ts";
+import { bashTouchesEvidence, bashTouchesTests, isEvidencePath, isTestPath } from "./lib/test-content.ts";
 import { reviewerToolBlockReason, resolveReviewerPath } from "./lib/reviewer-guard.ts";
 import { securityToolCallBlockReason } from "./lib/security-guard.ts";
 
 /**
- * agent-role-guard: enforce role boundaries for subagents.
- *
- * The subagent extension sets PI_AGENT_ROLE=<agent name> on each child process.
- *
- *   builder      must not see or touch test code: read/grep/find/ls/edit/write
- *                and shell access to test paths are blocked. Searches must
- *                name an explicit non-test location too, because an unscoped
- *                search scans the whole tree and can surface test code.
- *                Running the test suite is allowed.
- *   test-writer  may only create or edit test files; a write to any other path
- *                is blocked so production code stays with the builder.
- *   reviewer     is restricted by an allow-list: only read, grep, find, ls,
- *                bash and write are allowed. It may write only
- *                <cwd>/.pi/reviews/<sha>.json, and bash is limited to
- *                read-only inspection utilities, read-only git subcommands
- *                and the repo's configured workflow test command.
- *   security-reviewer  is strictly read-only through an allow-list: only read,
- *                grep, find and ls are allowed. Every other tool, including
- *                bash, write, edit and unknown tools, is blocked by default.
- *
- * Config (environment):
- *   PI_ROLE_GUARD=off   disable
- *
- * Inactive for every other role and for the main (non-subagent) session.
- * The parent-side counterpart is `subagent-firewall.ts`.
+ * agent-role-guard: enforce subagent role boundaries from PI_AGENT_ROLE.
+ * Builder may run the test command but not touch tests or evidence; test-writer
+ * only edits tests; no role writes test-evidence (the workflow gate owns it).
+ * Reviewer and security-reviewer use allow-lists; PI_ROLE_GUARD=off disables.
  */
 
 const ROLE = (process.env.PI_AGENT_ROLE ?? "").trim().toLowerCase();
@@ -129,6 +108,17 @@ function blockSecurityReviewer(reason: string) {
   };
 }
 
+function blockEvidence(role: string, action: string, target: string) {
+  return {
+    block: true,
+    reason:
+      `Role guard (${role}): ${action} test evidence "${target}" is not allowed.\n` +
+      `Test evidence under tests/test-evidence/, test/test-evidence/ or a root test-evidence/ directory ` +
+      `is written by the workflow gate, not by agents. ` +
+      `Run the declared workflow test command for feedback instead.`,
+  };
+}
+
 export default function (pi: ExtensionAPI) {
   if (OFF || (ROLE !== BUILDER && ROLE !== TEST_WRITER && ROLE !== REVIEWER && ROLE !== SECURITY_REVIEWER)) return;
 
@@ -139,6 +129,12 @@ export default function (pi: ExtensionAPI) {
       if (ROLE === TEST_WRITER) return blockTestWriter("malformed tool event");
       return blockBuilder("malformed tool event");
     }
+    // The workflow gate owns test evidence, never an agent, whatever the role.
+    if (isToolCallEventType("edit", event) || isToolCallEventType("write", event)) {
+      const target = String(event.input?.path ?? "");
+      if (isEvidencePath(target)) return blockEvidence(ROLE, "writing", target);
+    }
+
     // The reviewer is restricted by a strict allow-list.
     if (ROLE === REVIEWER) {
       const homeDir = homedir();
@@ -174,11 +170,18 @@ export default function (pi: ExtensionAPI) {
         const target = String(event.input?.path ?? "");
         if (!isTestPath(target)) return blockTestWriter(`writing non-test file "${target}"`);
       }
+      if (isToolCallEventType("bash", event)) {
+        const command = String(event.input?.command ?? "");
+        if (bashTouchesEvidence(command)) {
+          return blockEvidence(TEST_WRITER, "shell access to", command.slice(0, 120));
+        }
+      }
       return;
     }
 
     if (isToolCallEventType("read", event)) {
       const target = String(event.input?.path ?? "");
+      if (isEvidencePath(target)) return blockEvidence(BUILDER, "reading", target);
       if (isTestPath(target)) return blockBuilder(`reading test file "${target}"`);
       return;
     }
@@ -191,6 +194,7 @@ export default function (pi: ExtensionAPI) {
 
     if (isToolCallEventType("ls", event)) {
       const target = String(event.input?.path ?? "");
+      if (isEvidencePath(target)) return blockEvidence(BUILDER, "listing", target);
       if (isTestPath(target)) return blockBuilder(`listing test directory "${target}"`);
       return;
     }
@@ -198,6 +202,9 @@ export default function (pi: ExtensionAPI) {
     if (isToolCallEventType("grep", event)) {
       const path = String(event.input?.path ?? "");
       const glob = String(event.input?.glob ?? "");
+      if (isEvidencePath(path) || isEvidencePath(glob)) {
+        return blockEvidence(BUILDER, `searching`, `path="${path || "."}", glob="${glob}"`);
+      }
       if (isTestPath(path) || isTestPath(glob)) {
         return blockBuilder(`searching tests (path="${path || "."}", glob="${glob}")`);
       }
@@ -213,6 +220,9 @@ export default function (pi: ExtensionAPI) {
     if (isToolCallEventType("find", event)) {
       const path = String(event.input?.path ?? "");
       const pattern = String(event.input?.pattern ?? "");
+      if (isEvidencePath(path) || isEvidencePath(pattern)) {
+        return blockEvidence(BUILDER, `finding`, `path="${path || "."}", pattern="${pattern}"`);
+      }
       if (isTestPath(path) || isTestPath(pattern)) {
         return blockBuilder(`finding in tests (path="${path || "."}", pattern="${pattern}")`);
       }
@@ -227,6 +237,9 @@ export default function (pi: ExtensionAPI) {
 
     if (isToolCallEventType("bash", event)) {
       const command = String(event.input?.command ?? "");
+      if (bashTouchesEvidence(command)) {
+        return blockEvidence(BUILDER, `shell access to`, command.slice(0, 120));
+      }
       if (bashTouchesTests(command)) {
         return blockBuilder(`shell access to a test path: ${command.slice(0, 120)}`);
       }

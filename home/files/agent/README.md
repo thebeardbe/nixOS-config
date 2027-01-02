@@ -85,8 +85,12 @@ completion follow-up message. Never poll `subagent_status` (no waiting tool
 exists; do not try to block the turn). The blocking `subagent` tool stays for
 chain dispatch or an explicitly blocking call:
 
-- `builder` - production code, build, typecheck, lint.
-- `test-writer` - tests only, separate from the builder.
+- `builder` - production code, build, typecheck, lint. It may run the declared
+  test command for feedback and read its output, but never reads or edits test
+  files or test evidence.
+- `test-writer` - writes tests first, runs them red and reports the red run;
+  tests only, separate from the builder. The workflow gate writes test evidence
+  under `tests/test-evidence/`, `test/test-evidence/` or root `test-evidence/`.
 - `reviewer` - read-only senior review and red-team, restricted by a role
   guard: only read-only inspection shell commands, read-only git subcommands
   and the repo's configured test command are allowed, and writes are limited to
@@ -107,7 +111,8 @@ chain dispatch or an explicitly blocking call:
 Local prompt templates live in `prompts/` and are invoked as slash commands:
 
 - `build` (`/build <task>`) - delegate implementation to the builder.
-- `test` (`/test <what>`) - have the test-writer add and run tests.
+- `test` (`/test <what>`) - have the test-writer write tests first and run them
+  red.
 - `review` (`/review [scope]`) - dispatch the reviewer on the current change.
 - `fix` (`/fix <what>`) - one-line fix made directly by the orchestrator, then
   tests and one commit. It never pushes.

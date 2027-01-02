@@ -18,7 +18,14 @@ import { resolveAgentRoot, TEST_CONTENT_MARKER } from "./agent-root.mjs";
 
 const AGENT_ROOT = resolveAgentRoot([TEST_CONTENT_MARKER]);
 
-const { RUNNER, isTestPath, looksLikeTestContent, bashTouchesTests } = await import(
+const {
+  RUNNER,
+  isTestPath,
+  isEvidencePath,
+  looksLikeTestContent,
+  bashTouchesEvidence,
+  bashTouchesTests,
+} = await import(
   pathToFileURL(path.join(AGENT_ROOT, TEST_CONTENT_MARKER)).href,
 );
 
@@ -409,5 +416,178 @@ describe("RUNNER", () => {
   it("does not match an unrelated word that contains test letters", () => {
     assert.equal(RUNNER.test("contest the decision"), false);
     assert.equal(RUNNER.test("latest build"), false);
+  });
+});
+
+describe("isEvidencePath", () => {
+  it("recognises the tests/test-evidence, test/test-evidence and root test-evidence layouts", () => {
+    const paths = [
+      "tests/test-evidence/red.txt",
+      "tests/test-evidence/red/run.json",
+      "test/test-evidence/red.txt",
+      "test-evidence/red.txt",
+      "test-evidence/",
+      "tests/test-evidence",
+      "test/test-evidence",
+      "test-evidence",
+      "./tests/test-evidence/red.txt",
+      "src/tests/test-evidence/out.txt",
+      "/work/project/tests/test-evidence/red.txt",
+      "Tests/Test-Evidence/Red.txt",
+      "@tests/test-evidence/red.txt",
+      "  tests/test-evidence/red.txt  ",
+    ];
+    for (const p of paths) {
+      assert.equal(isEvidencePath(p), true, `${p} should be an evidence path`);
+    }
+  });
+
+  it("rejects near-miss names that are not the evidence directory", () => {
+    const paths = [
+      "tests/test-evidence-notes.md",
+      "test/test-evidence-notes.md",
+      "test-evidence-notes.md",
+      "test-evidence.md",
+      "test-evidence2/red.txt",
+      "tests/test-evidence2/red.txt",
+      "src/evidence.ts",
+      "src/evidence/report.txt",
+      "docs/test-evidence-notes/readme.md",
+      "mytest-evidence/red.txt",
+      "src/test_evidence/red.txt",
+      "tests/test_evidence/red.txt",
+      "tests/evidence/red.txt",
+      "test/evidence/red.txt",
+      "src/test-evidence.ts",
+      "src/evidence.ts",
+    ];
+    for (const p of paths) {
+      assert.equal(isEvidencePath(p), false, `${p} should not be an evidence path`);
+    }
+  });
+
+  it("rejects traversal paths that do not reach an evidence directory", () => {
+    const paths = ["../src/app.ts", "tests/../src/app.ts", "test/../src/evidence.ts", "../../README.md"];
+    for (const p of paths) {
+      assert.equal(isEvidencePath(p), false, `${p} should not be an evidence path`);
+    }
+  });
+
+  it("keeps detecting traversal paths that still reach an evidence directory", () => {
+    const paths = [
+      "../tests/test-evidence/red.txt",
+      "tests/../tests/test-evidence/red.txt",
+      "tests/test-evidence/../red.txt",
+      "tests/test-evidence/../test-evidence/red.txt",
+      "../../test-evidence/red.txt",
+      "foo/../test-evidence/red.txt",
+    ];
+    for (const p of paths) {
+      assert.equal(isEvidencePath(p), true, `${p} should still be detected as evidence`);
+    }
+  });
+
+  it("handles empty and non-string input without throwing", () => {
+    for (const v of ["", "   ", null, undefined, 0, false, {}]) {
+      assert.equal(isEvidencePath(v), false, `${JSON.stringify(v)} should not be an evidence path`);
+    }
+  });
+
+  it("trims whitespace and strips a leading @", () => {
+    assert.equal(isEvidencePath("  tests/test-evidence/red.txt  "), true);
+    assert.equal(isEvidencePath("@tests/test-evidence/red.txt"), true);
+    assert.equal(isEvidencePath("@src/evidence.ts"), false);
+  });
+});
+
+describe("bashTouchesEvidence", () => {
+  it("returns true for commands naming evidence files under tests, test and the root", () => {
+    const commands = [
+      "cat tests/test-evidence/red.txt",
+      "ls tests/test-evidence",
+      "rm -rf tests/test-evidence/",
+      "cat test/test-evidence/red.txt",
+      "rm -rf test/test-evidence",
+      "cat test-evidence/red.txt",
+      "ls test-evidence/",
+      "rm -rf test-evidence/",
+      "echo x > tests/test-evidence/red.txt",
+      "git add tests/test-evidence/red.txt",
+      "cp -r test-evidence/ /tmp/backup",
+      "cat ../tests/test-evidence/red.txt",
+      "find tests/test-evidence -name '*.txt'",
+      'cat "tests/test-evidence/red.txt"',
+    ];
+    for (const c of commands) {
+      assert.equal(bashTouchesEvidence(c), true, `expected true for: ${c}`);
+    }
+  });
+
+  it("returns true for a bare root test-evidence directory token", () => {
+    for (const c of ["rm -rf test-evidence", "ls test-evidence"]) {
+      assert.equal(bashTouchesEvidence(c), true, `expected true for: ${c}`);
+    }
+  });
+
+  it("returns false for near-miss and unrelated commands", () => {
+    const commands = [
+      "cat tests/test-evidence-notes.md",
+      "cat src/evidence.ts",
+      "ls src/evidence",
+      "cat docs/test-evidence-notes/readme.md",
+      "cat test-evidence.md",
+      "grep -rn evidence src/",
+      "git status",
+      "npm test",
+      "node --test tests/app.test.mjs",
+      "echo evidence",
+      "cat src/main.ts",
+      "cat ../src/evidence.ts",
+    ];
+    for (const c of commands) {
+      assert.equal(bashTouchesEvidence(c), false, `expected false for: ${c}`);
+    }
+  });
+
+  it("returns false for an empty command", () => {
+    assert.equal(bashTouchesEvidence(""), false);
+    assert.equal(bashTouchesEvidence("   "), false);
+  });
+});
+
+describe("bashTouchesTests evidence handling", () => {
+  it("returns true for shell access to evidence under tests, test and the root", () => {
+    const commands = [
+      "cat tests/test-evidence/red.txt",
+      "cat test/test-evidence/red.txt",
+      "cat test-evidence/red.txt",
+      "rm -rf test-evidence/",
+      "echo x > tests/test-evidence/red.txt",
+      "cat ../tests/test-evidence/red.txt",
+    ];
+    for (const c of commands) {
+      assert.equal(bashTouchesTests(c), true, `expected true for: ${c}`);
+    }
+  });
+
+  it("treats a runner command that names evidence as evidence, not an allowed runner", () => {
+    const commands = [
+      "node --test tests/test-evidence/red.test.mjs",
+      "node --test test-evidence/",
+      "npm test -- tests/test-evidence/red.test.mjs",
+      "python -m pytest test-evidence/",
+    ];
+    for (const c of commands) {
+      assert.equal(bashTouchesTests(c), true, `evidence must override the runner allowance: ${c}`);
+    }
+  });
+
+  it("keeps allowing ordinary runner commands and near-miss source paths", () => {
+    for (const c of ["npm test", "node --test tests/app.test.mjs", "pytest -q"]) {
+      assert.equal(bashTouchesTests(c), false, `runner should stay allowed: ${c}`);
+    }
+    for (const c of ["cat src/test-evidence-notes.md", "cat src/evidence.ts", "cat test-evidence.md"]) {
+      assert.equal(bashTouchesTests(c), false, `expected false for: ${c}`);
+    }
   });
 });

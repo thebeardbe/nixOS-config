@@ -9,6 +9,9 @@ block the turn). Do not implement it yourself.
 
 Task: $@
 
-Pass any relevant file paths and constraints. When it returns, show its
-Summary, Files changed and Evidence, then give the user a short manual test
-plan. Do not paste test files or test names into the builder's task.
+Pass any relevant file paths, constraints and the declared `workflow.testCommand`.
+The builder may run that test command for feedback and read its output, but it
+must not read, create or edit test files or test evidence. Do not paste test
+files, test names or test evidence into the builder's task. When it returns, show
+its Summary, Files changed and Evidence, then give the user a short manual test
+plan.

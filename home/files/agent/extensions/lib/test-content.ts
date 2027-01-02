@@ -1,9 +1,6 @@
 /**
- * Shared test-detection helpers for the agent extensions.
- *
- * Not an extension: pi only auto-discovers `extensions/*.ts` and
- * `extensions/--/index.ts`, so a file under `extensions/lib/` is inert and is
- * only loaded by the extensions that import it.
+ * Shared test-detection helpers for the agent extensions; inert under
+ * extensions/lib/ unless imported.
  */
 
 /** Test-runner invocations, which are allowed (the test may be run). */
@@ -19,13 +16,7 @@ const TEST_PATTERNS: RegExp[] = [
   /(^|\/)conftest\.py$/i,
   /(^|\/)__mocks__\//i,
   /\.feature$/i,
-  // Flat class-file layouts: FooTest.java, FooTests.cs, FooSpec.scala, FooIT.php.
-  // The suffix is case-sensitive and must be a whole trailing unit, so ordinary
-  // words that merely end in the letters (latest, unit, audit, credit, orbit,
-  // edit) are not restricted. `IT` additionally needs a non-uppercase boundary
-  // so it is not the tail of an all-caps word. The extension stays
-  // case-insensitive; explicit classes avoid the `i` flag that would make the
-  // suffix case-insensitive too.
+  // Flat class files (FooTest.java, FooIT.php): case-sensitive trailing unit.
   /(^|\/)[^/]*(?:Tests|Test|Spec|(?<![A-Z])IT)\.(?:[jJ][aA][vV][aA]|[kK][tT][sS]?|[sS][cC][aA][lL][aA]|[gG][rR][oO][oO][vV][yY]|[cC][sS]|[fF][sS]|[vV][bB]|[pP][hH][pP])$/,
 ];
 
@@ -41,10 +32,30 @@ export function isTestPath(value: unknown): boolean {
   return TEST_PATTERNS.some((re) => re.test(s));
 }
 
-/** True when a shell command reaches into test paths (runners excepted). */
+const EVIDENCE_PATTERN = /(^|\/)(?:tests?\/)?test-evidence(\/|$)/i;
+
+/** True when a path/glob names workflow test evidence, which agents never write. */
+export function isEvidencePath(value: unknown): boolean {
+  const s = String(value ?? "").replace(/^@/, "").trim();
+  if (!s) return false;
+  return EVIDENCE_PATTERN.test(s);
+}
+
+/** True when a shell command names a test-evidence path. */
+export function bashTouchesEvidence(command: string): boolean {
+  const cmd = String(command ?? "");
+  if (!cmd) return false;
+  const tokens = cmd.match(/[^\s;|&()<>'"]+/g) ?? [];
+  return tokens.some(
+    (t) => (isPathShaped(t) || t.toLowerCase() === "test-evidence") && isEvidencePath(t),
+  );
+}
+
+/** True when a shell command reaches into test paths (runners excepted for tests). */
 export function bashTouchesTests(command: string): boolean {
   const cmd = String(command ?? "");
   if (!cmd) return false;
+  if (bashTouchesEvidence(cmd)) return true;
   if (RUNNER.test(cmd)) return false;
   const tokens = cmd.match(/[^\s;|&()<>'"]+/g) ?? [];
   // Only path-shaped tokens count: a bare word like "tests" in prose (or in a
@@ -75,12 +86,8 @@ const PROHIBITION_LOOKBEHIND = 40;
 const PROHIBITION = /\b(?:do not|don't|dont|never|must not|should not|avoid|without|not)\b[^.;:\n]*$/i;
 
 /**
- * True when the text tells an agent to go and read test code.
- *
- * A prohibition is not an instruction: "do not read the suite here" names a
- * location in order to forbid it, and refusing that wording would push the
- * author towards a vaguer constraint. Only the verb's own clause is consulted,
- * so a later sentence that really does instruct is still caught.
+ * True when the text tells an agent to read test code. A prohibition in the
+ * verb's own clause is allowed; a later genuine instruction is still caught.
  */
 function asksToReadTests(s: string): boolean {
   for (const verb of s.matchAll(READ_VERB)) {
@@ -99,18 +106,8 @@ function asksToReadTests(s: string): boolean {
 /**
  * Heuristic: does this text hand test source, a test name, or test output to an
  * agent that must not see tests? Returns a short reason, or null when clean.
- *
- * Two dimensions are kept apart on purpose, because they are different risks:
- *
- *   - content (this function): test source, a case identifier, runner output.
- *     Text that carries any of them is a leak and must be refused.
- *   - location (`isTestPath`): whether a path names test code. Only tool access
- *     to that path is a problem, which is what the role guard blocks. Naming a
- *     location in prose leaks nothing, and a prohibition that names it is
- *     stricter rather than looser, so it must not be refused for saying so.
- *
- * So this function does not consult `isTestPath`. Do not re-add a bare path
- * scan here: it pushes callers towards vaguer instructions.
+ * This checks content only; a named location in prose leaks nothing, and a
+ * prohibition naming one must stay allowed, so do not scan paths here.
  */
 export function looksLikeTestContent(text: string): string | null {
   const s = String(text ?? "");
